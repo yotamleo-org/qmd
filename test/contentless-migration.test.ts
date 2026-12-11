@@ -145,6 +145,28 @@ describe("bridge build B (max user_version 2)", () => {
     }
   });
 
+  test("a refused open of a settled store creates no file beside it", () => {
+    const dir = freshDir("bridge-no-sidecars");
+    const env = sandboxEnv(dir);
+    const db = join(dir, "index.sqlite");
+    copyStore(v2Fixture, db);
+    const stamped = runDriver(baseline, db, "open", undefined, env);
+    expect(stamped.status, stamped.stderr).toBe(0);
+    // Close the store cleanly at version 3: the WAL is checkpointed away.
+    const raw = runDriver(baseline, db, "stamp-kill", "3", env);
+    expect(wasKilled(raw)).toBe(true);
+    const checkpoint = runDriver(baseline, db, "digest", "[]", env);
+    expect(checkpoint.status, checkpoint.stderr).toBe(0);
+    expect(readdirSync(dir).filter((name) => name.startsWith("index.sqlite"))).toEqual(["index.sqlite"]);
+    const before = storeDigest(db);
+
+    const run = runDriver(bridge, db, "open", undefined, env);
+
+    expect(run.status).not.toBe(0);
+    expect(readdirSync(dir).filter((name) => name.startsWith("index.sqlite"))).toEqual(["index.sqlite"]);
+    expect(storeDigest(db)).toEqual(before);
+  });
+
   test("opens the baseline v2 store and answers the same ranked hits as the baseline", () => {
     const copy = fixtureCopy(v2Fixture, "bridge-v2");
     const baselineRun = runDriver(baseline, copy.db, "digest", JSON.stringify(QUERIES), copy.env);

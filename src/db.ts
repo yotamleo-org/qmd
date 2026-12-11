@@ -11,7 +11,7 @@
  * SQLite build before creating any database instances.
  */
 
-import { statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 
 export const isBun = "Bun" in globalThis;
 
@@ -184,15 +184,38 @@ function fileBytes(path: string): number {
 }
 
 /**
- * Read a store file's `user_version` without writing to it. A read-only
- * connection neither switches the journal mode nor checkpoints or removes the
- * WAL when it closes, so the file and its WAL keep their bytes. A file that is
- * absent, or empty with no WAL, is a store that does not exist yet.
+ * The `user_version` in a database file's 100-byte header (big-endian at offset
+ * 60), or null when the file is not a SQLite database. Only the main file is
+ * read, so it is the answer only while no WAL carries newer frames.
+ */
+function headerUserVersion(file: string): number | null {
+  const header = Buffer.alloc(100);
+  const fd = openSync(file, "r");
+  try {
+    if (readSync(fd, header, 0, 100, 0) < 100) return null;
+  } finally {
+    closeSync(fd);
+  }
+  return header.toString("latin1", 0, 16) === "SQLite format 3\0" ? header.readInt32BE(60) : null;
+}
+
+/**
+ * Read a store file's `user_version` without writing to it. A file that is
+ * absent, or empty with no WAL, is a store that does not exist yet. A stamped
+ * file with no WAL or shared-memory sidecar is read from its header, so the
+ * probe creates no file at all. Otherwise a read-only connection reads through
+ * the WAL; it neither switches the journal mode nor checkpoints or removes the
+ * WAL when it closes, so the database and its WAL keep their bytes.
  */
 export function probeStoreFile(path: string): StoreProbe {
   const file = probeFilePath(path);
   if (file === null || (fileBytes(file) === 0 && fileBytes(`${file}-wal`) === 0)) {
     return { userVersion: 0, hasStore: false };
+  }
+  if (!existsSync(`${file}-wal`) && !existsSync(`${file}-shm`)) {
+    const stamped = headerUserVersion(file);
+    // A stamp means an index was created; only an unstamped file needs its schema read.
+    if (stamped !== null && stamped !== 0) return { userVersion: stamped, hasStore: true };
   }
   const db = new _Database(file, { readonly: true }) as Database;
   try {
