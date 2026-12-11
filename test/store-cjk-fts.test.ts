@@ -54,12 +54,15 @@ import type { CollectionConfig } from "../src/collections.js";
 const FTS_CJK_NORMALIZED_VERSION = "1";
 
 let testDir: string;
+const savedMaintenance = process.env.QMD_MAINTENANCE_MIGRATE_V3;
 
 beforeAll(async () => {
   testDir = await mkdtemp(join(tmpdir(), "qmd-cjk-fts-"));
 });
 
 afterAll(async () => {
+  if (savedMaintenance === undefined) delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
+  else process.env.QMD_MAINTENANCE_MIGRATE_V3 = savedMaintenance;
   try {
     await rm(testDir, { recursive: true, force: true });
   } catch {

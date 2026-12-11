@@ -83,6 +83,14 @@ async function main(): Promise<unknown> {
       process.kill(process.pid, "SIGKILL");
       return null;
     }
+    case "damage-kill": {
+      // Run the damage SQL and die with it still in the WAL.
+      const db = dbmod.openDatabase(dbPath!);
+      db.exec(`PRAGMA wal_autocheckpoint = 0`);
+      db.exec(argument!);
+      process.kill(process.pid, "SIGKILL");
+      return null;
+    }
     case "legacy-vectors": {
       // Rewind a store seeded without vectors to version 1: a legacy hash_seq
       // vec0 table holds one vector per document hash.

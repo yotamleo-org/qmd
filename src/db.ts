@@ -218,7 +218,7 @@ function headerUserVersion(file: string): number | null {
  * the WAL; it neither switches the journal mode nor checkpoints or removes the
  * WAL when it closes, so the database and its WAL keep their bytes.
  */
-export function probeStoreFile(path: string): StoreProbe {
+export function probeStoreFile(path: string, inspect?: (readonly: Database, probe: StoreProbe) => void): StoreProbe {
   const file = probeFilePath(path);
   if (file === null || (fileBytes(file) === 0 && fileBytes(`${file}-wal`) === 0)) {
     return { userVersion: 0, hasStore: false };
@@ -231,7 +231,9 @@ export function probeStoreFile(path: string): StoreProbe {
   const db = new _Database(file, { readonly: true }) as Database;
   try {
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutFromEnv()}`);
-    return readStoreProbe(db);
+    const probe = readStoreProbe(db);
+    inspect?.(db, probe);
+    return probe;
   } finally {
     db.close();
   }
@@ -242,8 +244,12 @@ export function probeStoreFile(path: string): StoreProbe {
  * The judgement reads through a read-only connection before the WAL switch, so
  * a refused open leaves the database and its WAL exactly as they were.
  */
-export function openStoreDatabase(path: string, refuse: (probe: StoreProbe) => string | null): Database {
-  const message = refuse(probeStoreFile(path));
+export function openStoreDatabase(
+  path: string,
+  refuse: (probe: StoreProbe) => string | null,
+  inspect?: (readonly: Database, probe: StoreProbe) => void,
+): Database {
+  const message = refuse(probeStoreFile(path, inspect));
   if (message !== null) throw new StoreOpenRefusedError(message);
   return openDatabase(path);
 }

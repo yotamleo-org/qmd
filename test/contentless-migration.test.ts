@@ -507,6 +507,18 @@ describe("build C: maintenance migration v2 -> v3", () => {
   });
 });
 
+describe("build C: an engine without contentless_delete is found out before the maintenance migration writes", () => {
+  test("initializeDatabase probes the engine ahead of every schema and vector step", () => {
+    const text = readFileSync(join(REPO_ROOT, "src", "store.ts"), "utf8");
+    const body = text.slice(text.indexOf("function initializeDatabase("));
+    const probe = body.indexOf("assertContentlessDeleteSupported(db)");
+    expect(probe).toBeGreaterThan(-1);
+    for (const step of ["loadSqliteVec(db)", 'DROP TABLE IF EXISTS path_contexts', "ensureDocumentsFtsSchema(db)", "runStoreMigrations(db"]) {
+      expect(body.indexOf(step), step).toBeGreaterThan(probe);
+    }
+  });
+});
+
 describe("build C: a v3 store that does not match the layout is refused, not repaired", () => {
   function v3Copy(name: string) {
     const dir = freshDir(name);
@@ -535,6 +547,21 @@ describe("build C: a v3 store that does not match the layout is refused, not rep
     expect(run.stderr).toMatch(/not repaired automatically/);
     expect(storeDigest(db)).toEqual(before);
     void dir;
+  });
+
+  test("refuses a damaged store whose damage is still in the WAL, leaving database and WAL bytes alone", () => {
+    const { db, env } = v3Copy("c-mismatch-live-wal");
+    const killed = runDriver(current, db, "damage-kill", "DROP TRIGGER documents_au", env);
+    expect(wasKilled(killed)).toBe(true);
+    const before = storeDigest(db);
+    expect(before.wal).not.toBe("absent");
+
+    const run = runDriver(current, db, "open", undefined, env);
+
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/documents_au/);
+    expect(run.stderr).toMatch(/not repaired automatically/);
+    expect(storeDigest(db)).toEqual(before);
   });
 });
 
@@ -653,7 +680,9 @@ describe("build C: a killed migration restarts to a complete store", () => {
     const opened = runDriver(current, db, "open", undefined, env);
 
     expect(opened.status, opened.stderr).toBe(0);
-    const tables = runDriver(current, db, "check", undefined, env).json?.shadowTables as string[];
+    const checked = runDriver(current, db, "check", undefined, env);
+    expect(checked.status, checked.stderr).toBe(0);
+    const tables = checked.json?.shadowTables as string[];
     expect(tables.filter((name) => name.startsWith(live))).not.toEqual([]);
     expect(tables.filter((name) => name.includes(`_${deadPid}_`))).toEqual([]);
   });

@@ -1549,7 +1549,7 @@ function assertContentlessDeleteSupported(db: Database): void {
  * marker. A mismatch is reported, never repaired: the old repair loop drops and
  * recreates the table, which on a v3 store would discard the postings.
  */
-function assertContentlessStoreIntact(db: Database): void {
+export function assertContentlessStoreIntact(db: Database): void {
   const problems: string[] = [];
   if (!documentsFtsExists(db)) problems.push("documents_fts is missing");
   else if (!documentsFtsIsContentless(db)) problems.push("documents_fts is not the contentless-delete table");
@@ -1697,6 +1697,9 @@ function initializeDatabase(db: Database, path: string): void {
   const maintenance = maintenanceMigrationRequested();
   const refusal = storeOpenRefusal(path, opened, maintenance);
   if (refusal !== null) throw new StoreOpenRefusedError(refusal);
+  // The maintenance migration ends in a contentless_delete table, so an engine
+  // without it is found out before any schema or vector write.
+  if (opened.hasStore && opened.userVersion < CONTENTLESS_FTS_VERSION) assertContentlessDeleteSupported(db);
 
   try {
     loadSqliteVec(db);
@@ -3504,7 +3507,11 @@ async function embedWithIndexLockHeld(
  */
 export function createStore(dbPath?: string): Store {
   const resolvedPath = dbPath || getDefaultDbPath();
-  const db = openStoreDatabase(resolvedPath, (probe) => storeOpenRefusal(resolvedPath, probe));
+  const db = openStoreDatabase(
+    resolvedPath,
+    (probe) => storeOpenRefusal(resolvedPath, probe),
+    (readonly, probe) => { if (probe.userVersion === CONTENTLESS_FTS_VERSION) assertContentlessStoreIntact(readonly); },
+  );
   try {
     initializeDatabase(db, resolvedPath);
   } catch (err) {
