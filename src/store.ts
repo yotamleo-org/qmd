@@ -1549,7 +1549,7 @@ function assertContentlessDeleteSupported(db: Database): void {
  * marker. A mismatch is reported, never repaired: the old repair loop drops and
  * recreates the table, which on a v3 store would discard the postings.
  */
-export function assertContentlessStoreIntact(db: Database): void {
+function assertContentlessStoreIntact(db: Database): void {
   const problems: string[] = [];
   if (!documentsFtsExists(db)) problems.push("documents_fts is missing");
   else if (!documentsFtsIsContentless(db)) problems.push("documents_fts is not the contentless-delete table");
@@ -3510,7 +3510,10 @@ export function createStore(dbPath?: string): Store {
   const db = openStoreDatabase(
     resolvedPath,
     (probe) => storeOpenRefusal(resolvedPath, probe),
-    (readonly, probe) => { if (probe.userVersion === CONTENTLESS_FTS_VERSION) assertContentlessStoreIntact(readonly); },
+    (readonly, probe) => {
+      if (probe.userVersion === CONTENTLESS_FTS_VERSION) assertContentlessStoreIntact(readonly);
+      else if (probe.hasStore && probe.userVersion < CONTENTLESS_FTS_VERSION && maintenanceMigrationRequested()) assertContentlessDeleteSupported(readonly);
+    },
   );
   try {
     initializeDatabase(db, resolvedPath);

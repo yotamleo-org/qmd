@@ -195,9 +195,11 @@ function fileBytes(path: string): number {
 }
 
 /**
- * The `user_version` in a database file's 100-byte header (big-endian at offset
- * 60), or null when the file is not a SQLite database. Only the main file is
- * read, so it is the answer only while no WAL carries newer frames.
+ * The `user_version` in the 100-byte header (big-endian at offset 60) of a
+ * WAL-mode database file, or null when the file is not a SQLite database or is
+ * not in WAL mode (opening a rollback-journal file for writing would switch it,
+ * so such a file takes the read-only probe). Only the main file is read, so it
+ * is the answer only while no WAL carries newer frames.
  */
 function headerUserVersion(file: string): number | null {
   const header = Buffer.alloc(100);
@@ -207,7 +209,8 @@ function headerUserVersion(file: string): number | null {
   } finally {
     closeSync(fd);
   }
-  return header.toString("latin1", 0, 16) === "SQLite format 3\0" ? header.readInt32BE(60) : null;
+  const isWal = header.readUInt8(18) === 2 && header.readUInt8(19) === 2;
+  return isWal && header.toString("latin1", 0, 16) === "SQLite format 3\0" ? header.readInt32BE(60) : null;
 }
 
 /**

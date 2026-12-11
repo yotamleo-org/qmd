@@ -13,7 +13,7 @@
  * before and after the open.
  */
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -547,6 +547,24 @@ describe("build C: a v3 store that does not match the layout is refused, not rep
     expect(run.stderr).toMatch(/not repaired automatically/);
     expect(storeDigest(db)).toEqual(before);
     void dir;
+  });
+
+  test("refuses a damaged store in rollback-journal mode without switching it to WAL", async () => {
+    const { db, env } = v3Copy("c-mismatch-rollback-journal");
+    const { openDatabase } = await import("../src/db.js");
+    const raw = openDatabase(db);
+    raw.exec(`PRAGMA journal_mode = DELETE`);
+    raw.exec(`DROP TRIGGER documents_au`);
+    raw.close();
+    const before = storeDigest(db);
+    expect(before.wal).toBe("absent");
+
+    const run = runDriver(current, db, "open", undefined, env);
+
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/documents_au/);
+    expect(storeDigest(db)).toEqual(before);
+    expect(existsSync(`${db}-wal`)).toBe(false);
   });
 
   test("refuses a damaged store whose damage is still in the WAL, leaving database and WAL bytes alone", () => {
