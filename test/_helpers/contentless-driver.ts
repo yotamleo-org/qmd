@@ -11,6 +11,7 @@
  * command throws, which is how a refused open reaches the test.
  */
 import { createHash } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
 
 type Doc = { collection: string; path: string; title: string; body: string; active?: boolean };
 type SeedSpec = { docs: Doc[]; vectors?: boolean };
@@ -128,10 +129,17 @@ async function main(): Promise<unknown> {
       }
     }
     case "migrate-pause": {
-      const [phase, ms] = argument!.split(":");
+      // Argument: a directory. Write `ready` once the shadow is built, then
+      // hold it there until the caller writes `release`.
       const hooks: MigrationHooks = store;
       hooks._setContentlessMigrationHookForTesting?.((reached) => {
-          if (reached === phase) dbmod.sleepSync(Number(ms));
+          if (reached !== "shadow-built") return;
+          writeFileSync(`${argument}/ready`, "");
+          const deadline = Date.now() + 60_000;
+          while (!existsSync(`${argument}/release`)) {
+            if (Date.now() > deadline) throw new Error("migrate-pause: never released");
+            dbmod.sleepSync(25);
+          }
         });
       const s = store.createStore(dbPath!);
       try {

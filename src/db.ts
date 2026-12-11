@@ -173,15 +173,9 @@ function readStoreProbeSnapshot(db: Database): StoreProbe {
   return { userVersion, hasStore };
 }
 
+// Neither driver parses `file:` URIs, so every other path is a literal file name.
 function probeFilePath(path: string): string | null {
-  if (path === "" || path === ":memory:") return null;
-  if (!path.startsWith("file:")) return path;
-  try {
-    const url = new URL(path);
-    return url.pathname === "" || url.pathname === ":memory:" ? null : decodeURIComponent(url.pathname);
-  } catch {
-    return null;
-  }
+  return path === "" || path === ":memory:" ? null : path;
 }
 
 function fileBytes(path: string): number {

@@ -1490,6 +1490,7 @@ function documentsFtsIsContentless(db: Database): boolean {
   if (!sql.includes("content=''") || !sql.includes("contentless_delete=1") || !sql.includes("tokenize='porterunicode61'")) {
     return false;
   }
+  if (/detail=['"]?(none|column)/.test(sql)) return false;
   const names = documentsFtsColumnNames(db);
   return names.length === 3 && names[0] === "filepath" && names[1] === "title" && names[2] === "body";
 }
@@ -1535,7 +1536,8 @@ function assertContentlessStoreIntact(db: Database): void {
   for (const name of FTS_TRIGGER_NAMES) {
     if (!triggers.has(name)) problems.push(`trigger ${name} is missing`);
   }
-  if (cjkRebuildVersion(db) !== FTS_CJK_NORMALIZED_VERSION) problems.push("the fts_cjk_normalized_version marker is missing or stale");
+  const hasConfig = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_config'`).get();
+  if (!hasConfig || cjkRebuildVersion(db) !== FTS_CJK_NORMALIZED_VERSION) problems.push("the fts_cjk_normalized_version marker is missing or stale");
   if (problems.length > 0) {
     throw new Error(
       `qmd: this store is at user_version ${CONTENTLESS_FTS_VERSION} but does not match that layout (${problems.join("; ")}). ` +
@@ -1593,8 +1595,8 @@ export function migrateFtsToContentless(db: Database): void {
   if (getUserVersion(db) < VECTOR_PARTITION_VERSION) {
     throw new Error(
       `qmd: user_version ${CONTENTLESS_FTS_VERSION} comes after the vector partition migration (user_version ${VECTOR_PARTITION_VERSION}), ` +
-      `which has not completed on this store (sqlite-vec unavailable, or the migration deferred). Nothing was changed; ` +
-      `open the store once with sqlite-vec loaded, then migrate.`
+      `which has not completed on this store (sqlite-vec unavailable, or the migration deferred). documents_fts was not converted, but earlier migration ` +
+      `steps may already be committed. Open the store once with sqlite-vec loaded, then migrate, or restore the backup.`
     );
   }
   assertContentlessDeleteSupported(db);
@@ -1660,6 +1662,9 @@ function initializeDatabase(db: Database, path: string): void {
   const maintenance = maintenanceMigrationRequested();
   const refusal = storeOpenRefusal(path, opened, maintenance);
   if (refusal !== null) throw new StoreOpenRefusedError(refusal);
+  // A stamped store with no sidecars skips the read-only inspection, so its
+  // layout is judged here, before any statement that could create a table.
+  if (opened.userVersion >= CONTENTLESS_FTS_VERSION) assertContentlessStoreIntact(db);
   // The maintenance migration ends in a contentless_delete table, so an engine
   // without it is found out before any schema or vector write.
   if (opened.hasStore && opened.userVersion < CONTENTLESS_FTS_VERSION) assertContentlessDeleteSupported(db);
@@ -1791,7 +1796,6 @@ function initializeDatabase(db: Database, path: string): void {
   // refused it otherwise), so it is first settled at v2, content-bearing, and
   // then published as v3.
   if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) {
-    assertContentlessStoreIntact(db);
     sweepOrphanFtsShadows(db);
     runStoreMigrations(db, migrationDeps);
     return;
@@ -1805,7 +1809,7 @@ function initializeDatabase(db: Database, path: string): void {
   if (_sqliteVecAvailable !== true && vecLayout(db).kind === "legacy") {
     throw new Error(
       `qmd: user_version ${CONTENTLESS_FTS_VERSION} comes after the vector partition migration, which needs sqlite-vec ` +
-      `and it is unavailable (${_sqliteVecUnavailableReason ?? "not loaded"}). Nothing was changed.`
+      `and it is unavailable (${_sqliteVecUnavailableReason ?? "not loaded"}). The full-text index and vector tables were not changed.`
     );
   }
   ensureDocumentsFtsSchema(db);

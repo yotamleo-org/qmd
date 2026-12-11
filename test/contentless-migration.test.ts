@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -448,17 +448,19 @@ describe("build C: maintenance migration v2 -> v3", () => {
     const copy = fixtureCopy(v2Fixture, "c-migrate-race");
     const env = { ...copy.env, ...MAINTENANCE };
 
-    // The first holds its finished shadow for a second; the second publishes in that window.
-    let slowEnded = 0;
-    const slow = spawnDriver(current, copy.db, "migrate-pause", "shadow-built:4000", env).then((run) => {
-      slowEnded = Date.now();
+    const signals = freshDir("c-migrate-race-signals");
+    let slowSettled = false;
+    const slow = spawnDriver(current, copy.db, "migrate-pause", signals, env).then((run) => {
+      slowSettled = true;
       return run;
     });
-    await new Promise((resolveWait) => setTimeout(resolveWait, 1500));
+    while (!existsSync(join(signals, "ready"))) {
+      expect(slowSettled, "the first opener ended before building its shadow").toBe(false);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+    }
     const fast = await spawnDriver(current, copy.db, "open", undefined, env);
-    const fastEnded = Date.now();
+    writeFileSync(join(signals, "release"), "");
     const slowDone = await slow;
-    expect(fastEnded).toBeLessThan(slowEnded);
 
     expect(fast.status, fast.stderr).toBe(0);
     expect(slowDone.status, slowDone.stderr).toBe(0);
@@ -472,7 +474,7 @@ describe("build C: maintenance migration v2 -> v3", () => {
     const { migrateFtsToContentless } = await import("../src/store.js");
     const db = openDatabase(copy.db);
     try {
-      expect(() => migrateFtsToContentless(db)).toThrow(/vector partition/);
+      expect(() => migrateFtsToContentless(db)).toThrow(/vector partition(?!.*Nothing was changed)/s);
     } finally {
       db.close();
     }
@@ -506,6 +508,8 @@ describe("build C: a v3 store that does not match the layout is refused, not rep
   test.each([
     ["a missing trigger", "DROP TRIGGER documents_au", /documents_au/],
     ["the CJK marker missing", "DELETE FROM store_config WHERE key = 'fts_cjk_normalized_version'", /marker|fts_cjk_normalized_version/],
+    ["a detail=none index", "DROP TABLE documents_fts; CREATE VIRTUAL TABLE documents_fts USING fts5(filepath, title, body, content='', contentless_delete=1, detail=none, tokenize='porter unicode61')", /not the contentless-delete table/],
+    ["the store_config table missing", "DROP TABLE store_config", /marker|fts_cjk_normalized_version/],
   ])("refuses %s and writes nothing", async (_name, damage, message) => {
     const { dir, db, env } = v3Copy(`c-mismatch-${_name.replaceAll(" ", "-")}`);
     const { openDatabase } = await import("../src/db.js");
@@ -555,6 +559,21 @@ describe("build C: a v3 store that does not match the layout is refused, not rep
     expect(run.stderr).toMatch(/documents_au/);
     expect(run.stderr).toMatch(/not repaired automatically/);
     expect(storeDigest(db)).toEqual(before);
+  });
+});
+
+describe("build C: a file: path is a plain file name to both drivers", () => {
+  test("the probe reads the same file the writable open would use", async () => {
+    const copy = fixtureCopy(v2Fixture, "c-file-prefix");
+    copyStore(copy.db, join(copy.dir, "file:relative.sqlite"));
+    const { probeStoreFile } = await import("../src/db.js");
+    const saved = process.cwd();
+    process.chdir(copy.dir);
+    try {
+      expect(probeStoreFile("file:relative.sqlite")).toEqual({ userVersion: 2, hasStore: true });
+    } finally {
+      process.chdir(saved);
+    }
   });
 });
 
