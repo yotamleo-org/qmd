@@ -79,6 +79,9 @@ function freshDbPath(): string {
 async function setEmptyConfig(): Promise<void> {
   const configDir = await mkdtemp(join(testDir, "config-"));
   process.env.QMD_CONFIG_DIR = configDir;
+  // These fixtures are pre-migration indexes; only the maintenance migration
+  // may open one, and it settles this rebuild at v2 before publishing v3.
+  process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
   const emptyConfig: CollectionConfig = { collections: {} };
   await writeFile(join(configDir, "index.yml"), YAML.stringify(emptyConfig));
 }
@@ -162,10 +165,10 @@ describe("rebuildFTSForCjkNormalization — bounded source scan", () => {
 
     // Isolate the migration function body so the assertion can't be satisfied
     // by an unrelated .all()/.iterate() elsewhere in the 4000-line file.
-    const startIdx = storeSrc.indexOf("function rebuildFTSForCjkNormalization(");
+    const startIdx = storeSrc.indexOf("function buildFtsShadow(");
     expect(startIdx).toBeGreaterThan(-1);
-    // initializeDatabase() is the next top-level function after the migration.
-    const endIdx = storeSrc.indexOf("function initializeDatabase(", startIdx);
+    // dropFtsShadow() follows the batched source scan.
+    const endIdx = storeSrc.indexOf("function dropFtsShadow(", startIdx);
     expect(endIdx).toBeGreaterThan(startIdx);
     const fnBodyRaw = storeSrc.slice(startIdx, endIdx);
 
@@ -192,13 +195,23 @@ describe("rebuildFTSForCjkNormalization — bounded source scan", () => {
     // INSERT INTO … SELECT (not ALTER TABLE … RENAME, which triggers SQLite
     // 3.25+ re-validation of dependent trigger bodies).
     expect(fnBody).toContain("documents_fts_rebuild");
-    expect(fnBody).toContain("INSERT INTO documents_fts");
+    const publishIdx = storeSrc.indexOf("function rebuildFTSForCjkNormalization(");
+    const publishEnd = storeSrc.indexOf("// Contentless-delete FTS (user_version 3)", publishIdx);
+    expect(publishIdx).toBeGreaterThan(endIdx);
+    expect(publishEnd).toBeGreaterThan(publishIdx);
+    const publishBody = storeSrc
+      .slice(publishIdx, publishEnd)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n")
+      .map(line => line.replace(/\/\/.*$/, ""))
+      .join("\n");
+    expect(publishBody).toContain("INSERT INTO documents_fts");
     // DELETE FROM documents_fts on leftover content-external FTS compiles as
     // SELECT T.name FROM documents (#792). Repair must run inside this
     // function *before* that DELETE (and before the version-stamp early
     // return), not only in initializeDatabase.
-    const ensureIdx = fnBody.indexOf("ensureDocumentsFtsSchema");
-    const deleteIdx = fnBody.indexOf("DELETE FROM documents_fts");
+    const ensureIdx = publishBody.indexOf("ensureDocumentsFtsSchema");
+    const deleteIdx = publishBody.indexOf("DELETE FROM documents_fts");
     expect(ensureIdx).toBeGreaterThan(-1);
     expect(deleteIdx).toBeGreaterThan(ensureIdx);
   });
@@ -572,7 +585,9 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
       expect(sql).toContain("title");
-      expect(sql).not.toMatch(/content\s*=/);
+      // A new store is created at user_version 3: the contentless-delete table.
+      expect(sql.replace(/\s+/g, "")).toContain("content=''");
+      expect(sql).toContain("contentless_delete=1");
     } finally {
       store.close();
     }
@@ -644,7 +659,9 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
       expect(sql).toContain("title");
-      expect(sql).not.toMatch(/content\s*=/);
+      // A new store is created at user_version 3: the contentless-delete table.
+      expect(sql.replace(/\s+/g, "")).toContain("content=''");
+      expect(sql).toContain("contentless_delete=1");
 
       const ver = store.db.prepare(
         `SELECT value FROM store_config WHERE key = 'fts_cjk_normalized_version'`
@@ -717,7 +734,10 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       ).get() as { sql?: string } | undefined;
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
-      expect(sql).not.toMatch(/content\s*=/);
+      // The external-content table is gone; the maintenance migration published
+      // the contentless-delete table in its place.
+      expect(sql).not.toContain("content='documents'");
+      expect(sql.replace(/\s+/g, "")).toContain("content=''");
 
       const cols = store.db.prepare(`PRAGMA table_info(documents_fts)`).all() as { name: string }[];
       const names = cols.map(c => c.name);

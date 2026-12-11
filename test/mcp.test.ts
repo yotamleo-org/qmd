@@ -997,6 +997,8 @@ describe.skipIf(!!process.env.CI)("MCP HTTP Transport", () => {
     // Point createStore() at our test DB
     process.env.INDEX_PATH = httpTestDbPath;
     process.env.QMD_CONFIG_DIR = httpTestConfigDir;
+    // The hand-built seed is a pre-v3 index: only the maintenance migration opens it.
+    process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
 
     handle = await startMcpHttpServer(0, { quiet: true }); // OS-assigned ephemeral port
     baseUrl = `http://localhost:${handle.port}`;
@@ -1005,6 +1007,7 @@ describe.skipIf(!!process.env.CI)("MCP HTTP Transport", () => {
   afterAll(async () => {
     await handle.stop();
 
+    delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
     // Restore env
     if (origIndexPath !== undefined) process.env.INDEX_PATH = origIndexPath;
     else delete process.env.INDEX_PATH;
@@ -1275,6 +1278,8 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     configDir = await mkdtemp(configPrefix);
     await writeFile(join(configDir, "index.yml"), YAML.stringify(testConfig));
 
+    // The hand-built seed is a pre-v3 index: only the maintenance migration opens it.
+    process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
     process.env.INDEX_PATH = dbPath;
     process.env.QMD_CONFIG_DIR = configDir;
     handle = await startMcpHttpServer(0, { quiet: true, dbPath });
@@ -1288,6 +1293,7 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     else delete process.env.INDEX_PATH;
     if (origConfigDir !== undefined) process.env.QMD_CONFIG_DIR = origConfigDir;
     else delete process.env.QMD_CONFIG_DIR;
+    delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
     try { unlinkSync(dbPath); } catch {}
     if (configDir) {
       try {
@@ -1589,6 +1595,9 @@ describe("MCP HTTP Transport — legacy FTS seed (#792)", () => {
   test("startMcpHttpServer opens a DB seeded like the MCP helper (name/body + content='documents')", async () => {
     const origIndexPath = process.env.INDEX_PATH;
     const origConfigDir = process.env.QMD_CONFIG_DIR;
+    // The seed is a pre-v3 index: only the maintenance migration may open it.
+    const origMaintenance = process.env.QMD_MAINTENANCE_MIGRATE_V3;
+    process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
     const dbPath = `/tmp/qmd-mcp-http-legacy-fts-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`;
     let configDir: string | undefined;
     let handle: HttpServerHandle | undefined;
@@ -1624,6 +1633,8 @@ describe("MCP HTTP Transport — legacy FTS seed (#792)", () => {
       else delete process.env.INDEX_PATH;
       if (origConfigDir !== undefined) process.env.QMD_CONFIG_DIR = origConfigDir;
       else delete process.env.QMD_CONFIG_DIR;
+      if (origMaintenance !== undefined) process.env.QMD_MAINTENANCE_MIGRATE_V3 = origMaintenance;
+      else delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
       try { unlinkSync(dbPath); } catch {}
       if (configDir) {
         try {

@@ -422,7 +422,10 @@ describe("Store Creation", () => {
     legacyDb.prepare(`INSERT INTO content_vectors (hash, seq, pos, model, total_chunks, embedded_at) VALUES (?, ?, ?, ?, ?, ?)`).run("hash1", 0, 0, model, 1, now);
     legacyDb.close();
 
+    // A pre-v3 index opens only as the maintenance migration.
+    process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
     const store = createStore(dbPath);
+    delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
     const indexNames = () => (store.db.prepare(`
       SELECT name FROM sqlite_master
       WHERE type='index' AND tbl_name='content_vectors'
@@ -3246,12 +3249,12 @@ describe("Reindex Collection", () => {
     `).get(before.hash) as { count: number };
     expect(vectorCount.count).toBe(1);
 
+    // documents_fts is contentless: ask it which rows match the path, not for the text.
+    const renamedId = afterRows.find((row) => row.active === 1)!.id;
     const ftsRows = store.db.prepare(`
-      SELECT rowid, filepath FROM documents_fts WHERE filepath = ?
-    `).all("docs/readme.md") as { rowid: number; filepath: string }[];
-    expect(ftsRows).toEqual([
-      { rowid: expect.any(Number), filepath: "docs/readme.md" }
-    ]);
+      SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'filepath:readme'
+    `).all() as { rowid: number }[];
+    expect(ftsRows).toEqual([{ rowid: renamedId }]);
 
     await cleanupTestDb(store);
   });

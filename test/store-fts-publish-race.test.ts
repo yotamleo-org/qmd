@@ -45,6 +45,9 @@ beforeEach(async () => {
   // Point config resolution at throwaway empty collections.
   const configDir = await mkdtemp(join(testDir, "config-"));
   process.env.QMD_CONFIG_DIR = configDir;
+  // The fixtures are pre-migration (v0) indexes; only the maintenance
+  // migration may open one, and it settles v2 (this rebuild) before v3.
+  process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
   const emptyConfig: CollectionConfig = { collections: {} };
   await writeFile(join(configDir, "index.yml"), YAML.stringify(emptyConfig));
 });
@@ -52,6 +55,7 @@ beforeEach(async () => {
 afterEach(async () => {
   _setFtsRebuildBeforePublishHookForTesting(null);
   delete process.env.QMD_CONFIG_DIR;
+  delete process.env.QMD_MAINTENANCE_MIGRATE_V3;
   try {
     await unlink(dbPath);
   } catch {

@@ -11,7 +11,7 @@
  *   const store = createStore();
  */
 
-import { openStoreDatabase, readStoreProbe, StoreOpenRefusedError, loadSqliteVec } from "./db.js";
+import { isBusyError, openStoreDatabase, readStoreProbe, StoreOpenRefusedError, loadSqliteVec } from "./db.js";
 // The embed lock is the one crash-safe cross-process domain for embedding this
 // index; store.ts is where every embed entry point (SDK, CLI, direct calls)
 // funnels through, so it joins that domain here rather than in each caller.
@@ -49,7 +49,10 @@ import {
   type VecLayout,
 } from "./vec-layout.js";
 import {
+  CONTENTLESS_FTS_VERSION,
   FTS_SYNC_TRIGGERS_VERSION,
+  maintenanceMigrationRequested,
+  VECTOR_PARTITION_VERSION,
   getUserVersion,
   migrateVectorLayout,
   runStoreMigrations,
@@ -1137,10 +1140,13 @@ function recreateDocumentsFts(db: Database): void {
 // the DROP+CREATE (or first CREATE) is atomic across connections, and
 // losers skip once any process has published the current table.
 function ensureDocumentsFtsSchema(db: Database): void {
+  // A v3 store holds the contentless table, which this content-bearing check
+  // rejects by design; "repairing" it would discard the postings.
+  if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) return;
   if (documentsFtsSchemaIsCurrent(db)) return;
   db.exec(`BEGIN IMMEDIATE`);
   try {
-    if (!documentsFtsSchemaIsCurrent(db)) {
+    if (getUserVersion(db) < CONTENTLESS_FTS_VERSION && !documentsFtsSchemaIsCurrent(db)) {
       if (documentsFtsExists(db)) {
         recreateDocumentsFts(db);
         // recreateDocumentsFts dropped the sync triggers. runStoreMigrations
@@ -1223,34 +1229,43 @@ export function _setFtsRebuildBeforePublishHookForTesting(
   _ftsRebuildBeforePublishHook = hook;
 }
 
-function rebuildFTSForCjkNormalization(db: Database): void {
-  // Repair leftover content-external FTS *before* the version check or the
-  // later `DELETE FROM documents_fts`. A stamped CJK version with a legacy
-  // `name` column would otherwise skip the rebuild, and DELETE still compiles
-  // as SELECT T.name FROM documents (#792).
-  ensureDocumentsFtsSchema(db);
-  if (cjkRebuildVersion(db) === FTS_CJK_NORMALIZED_VERSION) return;
+/**
+ * The per-process tables a rebuild or the v3 migration builds beside the live
+ * `documents_fts`: a content-bearing FTS table holding the normalized rows, and
+ * a plain table recording the identity of every row as it was read. Both names
+ * embed the builder's pid, which is how a later open tells an abandoned shadow
+ * from one still being built.
+ */
+type FtsShadow = {
+  rebuildTable: string;
+  snapshotTable: string;
+  quotedRebuild: string;
+  quotedSnapshot: string;
+};
 
-  // Clean up the legacy fixed-name shadow table left by an interrupted older
-  // rebuild implementation. New concurrent rebuilds use per-process names below.
-  dropTableIfExists(db, "documents_fts_rebuild");
+const FTS_SHADOW_NAME = /^documents_fts_(?:rebuild|snapshot)_(\d+)_\d+_[0-9a-z]*$/;
 
-  // Stream rows from disk and build into a per-process shadow FTS table plus a
-  // per-row identity snapshot. A fixed shadow name made concurrent cold opens
-  // collide (`database is locked`, then `no such table: documents_fts_rebuild`)
-  // before the schema version could be stamped. Publishing runs in one
-  // BEGIN IMMEDIATE with a double-checked version read, so only one process
-  // installs the rebuild, and it reconciles the snapshot's changes first.
+/**
+ * Stream rows from disk into a per-process shadow FTS table plus a per-row
+ * identity snapshot. A fixed shadow name made concurrent cold opens collide
+ * (`database is locked`, then `no such table: documents_fts_rebuild`) before
+ * the schema version could be stamped. No lock is held while it runs.
+ */
+function buildFtsShadow(db: Database): FtsShadow {
   const BATCH_SIZE = 500;
   const rebuildSuffix = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   const rebuildTable = `documents_fts_rebuild_${rebuildSuffix}`;
   const snapshotTable = `documents_fts_snapshot_${rebuildSuffix}`;
-  const quotedRebuildTable = quoteSqlIdentifier(rebuildTable);
-  const quotedSnapshotTable = quoteSqlIdentifier(snapshotTable);
+  const shadow: FtsShadow = {
+    rebuildTable,
+    snapshotTable,
+    quotedRebuild: quoteSqlIdentifier(rebuildTable),
+    quotedSnapshot: quoteSqlIdentifier(snapshotTable),
+  };
 
   try {
     db.exec(`
-      CREATE VIRTUAL TABLE ${quotedRebuildTable} USING fts5(
+      CREATE VIRTUAL TABLE ${shadow.quotedRebuild} USING fts5(
         filepath, title, body,
         tokenize='porter unicode61'
       )
@@ -1260,7 +1275,7 @@ function rebuildFTSForCjkNormalization(db: Database): void {
     // document id, so publishing can diff it against documents in SQL instead
     // of re-reading bodies or holding the writer lock during the build.
     db.exec(`
-      CREATE TABLE ${quotedSnapshotTable} (
+      CREATE TABLE ${shadow.quotedSnapshot} (
         id INTEGER PRIMARY KEY,
         hash TEXT NOT NULL,
         filepath TEXT NOT NULL,
@@ -1270,8 +1285,8 @@ function rebuildFTSForCjkNormalization(db: Database): void {
 
     type FtsRow = { id: number; collection: string; path: string; title: string; body: string; hash: string };
 
-    const insert = db.prepare(`INSERT INTO ${quotedRebuildTable}(rowid, filepath, title, body) VALUES (?, ?, ?, ?)`);
-    const insertSnapshot = db.prepare(`INSERT INTO ${quotedSnapshotTable}(id, hash, filepath, title) VALUES (?, ?, ?, ?)`);
+    const insert = db.prepare(`INSERT INTO ${shadow.quotedRebuild}(rowid, filepath, title, body) VALUES (?, ?, ?, ?)`);
+    const insertSnapshot = db.prepare(`INSERT INTO ${shadow.quotedSnapshot}(id, hash, filepath, title) VALUES (?, ?, ?, ?)`);
 
     // The transaction closes over a mutable `batch` buffer rather than taking the
     // batch as an argument: the wrapper's transaction() type only accepts scalar
@@ -1310,7 +1325,67 @@ function rebuildFTSForCjkNormalization(db: Database): void {
       flushBatch();
       lastId = batch[batch.length - 1]!.id;
     }
+  } catch (err) {
+    dropFtsShadow(db, shadow);
+    throw err;
+  }
+  return shadow;
+}
 
+function dropFtsShadow(db: Database, shadow: FtsShadow): void {
+  dropTableIfExists(db, shadow.rebuildTable);
+  dropTableIfExists(db, shadow.snapshotTable);
+}
+
+/**
+ * The rows the shadow holds stale, diffed against `documents` as the publish
+ * transaction sees it. The diff compares ids and hashes, so it never re-reads
+ * an unchanged body. Run inside the publish transaction.
+ */
+function ftsShadowChanges(db: Database, shadow: FtsShadow): { changedRows: FtsRefreshId[]; unseenRows: FtsRefreshId[] } {
+  // Same id, different identity: the document was rewritten (or
+  // deactivated/removed) after its shadow row was read, so that row is
+  // stale and must not be published by the bulk copy.
+  const changedRows = db.prepare(`
+    SELECT s.id AS id
+    FROM ${shadow.quotedSnapshot} s
+    LEFT JOIN documents d ON d.id = s.id
+    WHERE d.id IS NULL
+      OR d.active = 0
+      OR d.hash <> s.hash
+      OR s.filepath <> d.collection || '/' || d.path
+      OR s.title <> d.title
+  `).all() as FtsRefreshId[];
+  // Documents committed after the shadow's last batch read, plus
+  // documents that were inactive when their id was passed and are active
+  // now.
+  const unseenRows = db.prepare(`
+    SELECT d.id AS id
+    FROM documents d
+    LEFT JOIN ${shadow.quotedSnapshot} s ON s.id = d.id
+    WHERE d.active = 1 AND s.id IS NULL
+  `).all() as FtsRefreshId[];
+  return { changedRows, unseenRows };
+}
+
+function rebuildFTSForCjkNormalization(db: Database): void {
+  // Repair leftover content-external FTS *before* the version check or the
+  // later `DELETE FROM documents_fts`. A stamped CJK version with a legacy
+  // `name` column would otherwise skip the rebuild, and DELETE still compiles
+  // as SELECT T.name FROM documents (#792).
+  ensureDocumentsFtsSchema(db);
+  if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) return;
+  if (cjkRebuildVersion(db) === FTS_CJK_NORMALIZED_VERSION) return;
+
+  // Clean up the legacy fixed-name shadow table left by an interrupted older
+  // rebuild implementation. New concurrent rebuilds use per-process names below.
+  dropTableIfExists(db, "documents_fts_rebuild");
+
+  // Publishing runs in one BEGIN IMMEDIATE with a double-checked version read,
+  // so only one process installs the rebuild, and it reconciles the snapshot's
+  // changes first.
+  const shadow = buildFtsShadow(db);
+  try {
     // Both the shadow and its identity snapshot are complete; a concurrent
     // writer may commit from here on and is reconciled by the publish.
     _ftsRebuildBeforePublishHook?.(db);
@@ -1327,42 +1402,20 @@ function rebuildFTSForCjkNormalization(db: Database): void {
     // table at commit time: a row whose document is inactive or gone is not
     // published, a row whose document changed content/path/title is re-read
     // with CJK normalization, and a document the shadow never saw is added the
-    // same way. The diff compares ids and hashes, so it never re-reads an
-    // unchanged body and the lock covers only the copy plus the changed set.
+    // same way. The lock covers only the copy plus the changed set.
     // If another process won the race while this one was building its shadow,
     // skip the publish and only drop this process's private tables.
     db.exec(`BEGIN IMMEDIATE`);
     try {
       if (cjkRebuildVersion(db) !== FTS_CJK_NORMALIZED_VERSION) {
-        // Same id, different identity: the document was rewritten (or
-        // deactivated/removed) after its shadow row was read, so that row is
-        // stale and must not be published by the bulk copy below.
-        const changedRows = db.prepare(`
-          SELECT s.id AS id
-          FROM ${quotedSnapshotTable} s
-          LEFT JOIN documents d ON d.id = s.id
-          WHERE d.id IS NULL
-            OR d.active = 0
-            OR d.hash <> s.hash
-            OR s.filepath <> d.collection || '/' || d.path
-            OR s.title <> d.title
-        `).all() as FtsRefreshId[];
-        // Documents committed after the shadow's last batch read, plus
-        // documents that were inactive when their id was passed and are active
-        // now.
-        const unseenRows = db.prepare(`
-          SELECT d.id AS id
-          FROM documents d
-          LEFT JOIN ${quotedSnapshotTable} s ON s.id = d.id
-          WHERE d.active = 1 AND s.id IS NULL
-        `).all() as FtsRefreshId[];
+        const { changedRows, unseenRows } = ftsShadowChanges(db, shadow);
 
         // Bulk copy first: one statement and no per-row JS for the (normally
         // overwhelming) part of the corpus that did not change mid-rebuild.
         db.exec(`DELETE FROM documents_fts`);
         db.exec(
           `INSERT INTO documents_fts(rowid, filepath, title, body)
-           SELECT rowid, filepath, title, body FROM ${quotedRebuildTable}`
+           SELECT rowid, filepath, title, body FROM ${shadow.quotedRebuild}`
         );
 
         if (changedRows.length > 0 || unseenRows.length > 0) {
@@ -1380,15 +1433,269 @@ function rebuildFTSForCjkNormalization(db: Database): void {
       throw err;
     }
   } finally {
-    dropTableIfExists(db, rebuildTable);
-    dropTableIfExists(db, snapshotTable);
+    dropFtsShadow(db, shadow);
+  }
+}
+
+// =============================================================================
+// Contentless-delete FTS (user_version 3)
+// =============================================================================
+//
+// v3 stores `documents_fts` as an FTS5 table with content='' and
+// contentless_delete=1: the postings stay, the body copy goes. Columns, tokenizer,
+// rowid (= documents.id) and the bm25 weights are the v2 table's, so a ranked
+// search answers the same; only a SELECT of the text columns now returns NULL,
+// and nothing reads them (searchFTS joins documents and content by rowid).
+
+const DOCUMENTS_FTS_CONTENTLESS_DDL = `
+  CREATE VIRTUAL TABLE documents_fts USING fts5(
+    filepath, title, body,
+    content='', contentless_delete=1,
+    tokenize='porter unicode61'
+  )
+`;
+
+const FTS_TRIGGER_NAMES = ["documents_ai", "documents_ad", "documents_au"] as const;
+
+/**
+ * The v3 sync triggers, for callers that write directly to documents. A
+ * contentless table takes no INSERT OR REPLACE-style rewrite of a row's text,
+ * so an update deletes the rowid and inserts the new row. Production writes
+ * still normalize CJK in TypeScript after the trigger fired.
+ */
+function installContentlessFtsTriggers(db: Database): void {
+  for (const name of FTS_TRIGGER_NAMES) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+  db.exec(`
+    CREATE TRIGGER documents_ai AFTER INSERT ON documents
+    WHEN new.active = 1
+    BEGIN
+      INSERT INTO documents_fts(rowid, filepath, title, body)
+      SELECT
+        new.id,
+        new.collection || '/' || new.path,
+        new.title,
+        (SELECT doc FROM content WHERE hash = new.hash)
+      WHERE new.active = 1;
+    END
+  `);
+  db.exec(`
+    CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
+      DELETE FROM documents_fts WHERE rowid = old.id;
+    END
+  `);
+  db.exec(`
+    CREATE TRIGGER documents_au AFTER UPDATE ON documents
+    BEGIN
+      DELETE FROM documents_fts WHERE rowid = old.id;
+
+      INSERT INTO documents_fts(rowid, filepath, title, body)
+      SELECT
+        new.id,
+        new.collection || '/' || new.path,
+        new.title,
+        (SELECT doc FROM content WHERE hash = new.hash)
+      WHERE new.active = 1;
+    END
+  `);
+}
+
+function documentsFtsIsContentless(db: Database): boolean {
+  const row = db.prepare(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents_fts'`
+  ).get() as { sql?: string } | undefined | null;
+  const sql = (row?.sql ?? "").toLowerCase().replace(/\s+/g, "");
+  if (!sql.includes("content=''") || !sql.includes("contentless_delete=1") || !sql.includes("tokenize='porterunicode61'")) {
+    return false;
+  }
+  const names = documentsFtsColumnNames(db);
+  return names.length === 3 && names[0] === "filepath" && names[1] === "title" && names[2] === "body";
+}
+
+/**
+ * Why this SQLite cannot hold the v3 table, or null when it can. The probe is a
+ * temp table, so nothing reaches the database file; an engine that fails it
+ * stays paired with the v2 build and its v2 store.
+ */
+export function contentlessDeleteUnsupportedReason(db: Database): string | null {
+  try {
+    db.exec(`CREATE VIRTUAL TABLE temp.qmd_contentless_probe USING fts5(filepath, title, body, content='', contentless_delete=1, tokenize='porter unicode61')`);
+    try {
+      db.exec(`INSERT INTO temp.qmd_contentless_probe(rowid, filepath, title, body) VALUES (1, 'a/b.md', 'probe', 'probing words')`);
+      const matched = db.prepare(`SELECT rowid FROM temp.qmd_contentless_probe WHERE qmd_contentless_probe MATCH 'probe'`).all().length;
+      db.exec(`DELETE FROM temp.qmd_contentless_probe WHERE rowid = 1`);
+      const remaining = db.prepare(`SELECT rowid FROM temp.qmd_contentless_probe WHERE qmd_contentless_probe MATCH 'probe'`).all().length;
+      if (matched !== 1 || remaining !== 0) return "contentless_delete did not delete a posting it had matched";
+    } finally {
+      db.exec(`DROP TABLE IF EXISTS temp.qmd_contentless_probe`);
+    }
+    return null;
+  } catch (err) {
+    return `this SQLite cannot create or use an FTS5 contentless_delete table (${getErrorMessage(err)})`;
+  }
+}
+
+function assertContentlessDeleteSupported(db: Database): void {
+  const reason = contentlessDeleteUnsupportedReason(db);
+  if (reason !== null) {
+    throw new StoreOpenRefusedError(
+      `qmd: user_version ${CONTENTLESS_FTS_VERSION} needs FTS5 contentless_delete; ${reason}. Nothing was written. ` +
+      `Keep this index on the bridge build and its v2 store until the engine is upgraded.`
+    );
+  }
+}
+
+/**
+ * A v3 store must carry the exact table, its three triggers and the CJK
+ * marker. A mismatch is reported, never repaired: the old repair loop drops and
+ * recreates the table, which on a v3 store would discard the postings.
+ */
+function assertContentlessStoreIntact(db: Database): void {
+  const problems: string[] = [];
+  if (!documentsFtsExists(db)) problems.push("documents_fts is missing");
+  else if (!documentsFtsIsContentless(db)) problems.push("documents_fts is not the contentless-delete table");
+  const triggers = new Set((db.prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger'`).all() as { name: string }[]).map((r) => r.name));
+  for (const name of FTS_TRIGGER_NAMES) {
+    if (!triggers.has(name)) problems.push(`trigger ${name} is missing`);
+  }
+  if (cjkRebuildVersion(db) !== FTS_CJK_NORMALIZED_VERSION) problems.push("the fts_cjk_normalized_version marker is missing or stale");
+  if (problems.length > 0) {
+    throw new Error(
+      `qmd: this store is at user_version ${CONTENTLESS_FTS_VERSION} but does not match that layout (${problems.join("; ")}). ` +
+      `It is not repaired automatically: restore the backup taken before the migration together with the build that matches it.`
+    );
+  }
+}
+
+function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Drop the shadow tables a builder left behind when it died before cleaning up
+ * (a kill before publication, or after the commit). A table belongs to its
+ * builder while that pid is alive, so only a shadow whose pid is gone is
+ * removed; a builder in another process keeps its tables. Takes no write lock
+ * when there is nothing to drop.
+ */
+function sweepOrphanFtsShadows(db: Database): void {
+  const names = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'documents\\_fts\\_%' ESCAPE '\\'`).all() as { name: string }[])
+    .map((r) => r.name);
+  for (const name of names) {
+    const owner = FTS_SHADOW_NAME.exec(name);
+    if (!owner) continue;
+    const pid = Number(owner[1]);
+    if (pid === process.pid || pidIsAlive(pid)) continue;
+    try {
+      dropTableIfExists(db, name);
+    } catch (err) {
+      // Another connection holds the table or the lock; the next open retries.
+      if (!isBusyError(err)) throw err;
+    }
+  }
+}
+
+export type ContentlessMigrationPhase = "shadow-built" | "swapped" | "committed";
+
+/**
+ * Test-only seam inside the v3 migration, like the rebuild seam above: a test
+ * commits writes from another connection after the shadow is built, or kills
+ * the process at a phase. Production never installs a hook.
+ */
+let _contentlessMigrationHook: ((phase: ContentlessMigrationPhase, db: Database) => void) | null = null;
+
+/** @internal Install the v3 migration seam; pass null to clear it. */
+export function _setContentlessMigrationHookForTesting(
+  hook: ((phase: ContentlessMigrationPhase, db: Database) => void) | null
+): void {
+  _contentlessMigrationHook = hook;
+}
+
+/**
+ * Publish the v3 table over a settled v2 store: a content-bearing shadow of the
+ * normalized rows is built with no lock, then one IMMEDIATE transaction drops
+ * the old table and triggers, creates the contentless table, copies the shadow
+ * in, reconciles whatever changed since the snapshot, installs the triggers and
+ * stamps the CJK marker and user_version 3. A reader never sees an empty or
+ * half-stamped index, a kill before the commit leaves the v2 store as it was,
+ * and a second process that finds the stamp skips the publication.
+ */
+export function migrateFtsToContentless(db: Database): void {
+  if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) return;
+  if (getUserVersion(db) < VECTOR_PARTITION_VERSION) {
+    throw new Error(
+      `qmd: user_version ${CONTENTLESS_FTS_VERSION} comes after the vector partition migration (user_version ${VECTOR_PARTITION_VERSION}), ` +
+      `which has not completed on this store (sqlite-vec unavailable, or the migration deferred). Nothing was changed; ` +
+      `open the store once with sqlite-vec loaded, then migrate.`
+    );
+  }
+  assertContentlessDeleteSupported(db);
+  sweepOrphanFtsShadows(db);
+
+  const shadow = buildFtsShadow(db);
+  try {
+    _contentlessMigrationHook?.("shadow-built", db);
+    db.exec(`BEGIN IMMEDIATE`);
+    try {
+      if (getUserVersion(db) < CONTENTLESS_FTS_VERSION) {
+        const { changedRows, unseenRows } = ftsShadowChanges(db, shadow);
+        for (const name of FTS_TRIGGER_NAMES) db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+        db.exec(`DROP TABLE IF EXISTS documents_fts`);
+        db.exec(DOCUMENTS_FTS_CONTENTLESS_DDL);
+        _contentlessMigrationHook?.("swapped", db);
+        db.exec(
+          `INSERT INTO documents_fts(rowid, filepath, title, body)
+           SELECT rowid, filepath, title, body FROM ${shadow.quotedRebuild}`
+        );
+        if (changedRows.length > 0 || unseenRows.length > 0) {
+          refreshFtsRowsFromDocuments(db, changedRows, unseenRows);
+        }
+        installContentlessFtsTriggers(db);
+        db.prepare(`INSERT OR REPLACE INTO store_config(key, value) VALUES ('fts_cjk_normalized_version', ?)`).run(FTS_CJK_NORMALIZED_VERSION);
+        db.exec(`PRAGMA user_version = ${CONTENTLESS_FTS_VERSION}`);
+      }
+      db.exec(`COMMIT`);
+    } catch (err) {
+      db.exec(`ROLLBACK`);
+      throw err;
+    }
+    _contentlessMigrationHook?.("committed", db);
+  } finally {
+    dropFtsShadow(db, shadow);
+  }
+}
+
+/** A store that does not exist yet: table, triggers, marker and version in one transaction. */
+function createContentlessStore(db: Database): void {
+  assertContentlessDeleteSupported(db);
+  db.exec(`BEGIN IMMEDIATE`);
+  try {
+    if (getUserVersion(db) < CONTENTLESS_FTS_VERSION) {
+      if (documentsFtsExists(db)) {
+        throw new Error(`qmd: found an FTS table in a store at user_version ${getUserVersion(db)} with no documents; not replacing it`);
+      }
+      db.exec(DOCUMENTS_FTS_CONTENTLESS_DDL);
+      installContentlessFtsTriggers(db);
+      db.prepare(`INSERT OR REPLACE INTO store_config(key, value) VALUES ('fts_cjk_normalized_version', ?)`).run(FTS_CJK_NORMALIZED_VERSION);
+      db.exec(`PRAGMA user_version = ${CONTENTLESS_FTS_VERSION}`);
+    }
+    db.exec(`COMMIT`);
+  } catch (err) {
+    db.exec(`ROLLBACK`);
+    throw err;
   }
 }
 
 function initializeDatabase(db: Database, path: string): void {
   // The version gate ran on a read-only probe before this connection opened;
   // a process that stamped the file in between is caught here, before any DDL.
-  const refusal = storeOpenRefusal(path, readStoreProbe(db));
+  const opened = readStoreProbe(db);
+  const maintenance = maintenanceMigrationRequested();
+  const refusal = storeOpenRefusal(path, opened, maintenance);
   if (refusal !== null) throw new StoreOpenRefusedError(refusal);
 
   try {
@@ -1506,17 +1813,43 @@ function initializeDatabase(db: Database, path: string): void {
   `);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_file_sync_state_collection ON file_sync_state(collection)`);
 
-  // FTS - index filepath (collection/path), title, and content.
-  // Do not CREATE VIRTUAL TABLE here as an autocommit statement: FTS5
-  // IF NOT EXISTS races under WAL (see createDocumentsFtsTable).
-  ensureDocumentsFtsSchema(db);
-  runStoreMigrations(db, {
+  const migrationDeps = {
     installFtsSyncTriggers,
     sqliteVecAvailable: _sqliteVecAvailable === true,
     onProgress: vectorMigrationReporter(),
-  });
+  };
 
+  // v3: the contentless table. A store that is already v3 must match the
+  // layout; a store with no index yet is created at v3; an existing index
+  // below v3 got past the gate only as the maintenance migration (the gate
+  // refused it otherwise), so it is first settled at v2, content-bearing, and
+  // then published as v3.
+  if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) {
+    assertContentlessStoreIntact(db);
+    sweepOrphanFtsShadows(db);
+    runStoreMigrations(db, migrationDeps);
+    return;
+  }
+  if (!opened.hasStore) {
+    // Do not CREATE VIRTUAL TABLE as an autocommit statement: FTS5 IF NOT
+    // EXISTS races under WAL (see createDocumentsFtsTable). Creation is one
+    // transaction with a double-checked version read; a racing creator wins.
+    createContentlessStore(db);
+    runStoreMigrations(db, migrationDeps);
+    return;
+  }
+
+  if (_sqliteVecAvailable !== true && vecLayout(db).kind === "legacy") {
+    throw new Error(
+      `qmd: user_version ${CONTENTLESS_FTS_VERSION} comes after the vector partition migration, which needs sqlite-vec ` +
+      `and it is unavailable (${_sqliteVecUnavailableReason ?? "not loaded"}). Nothing was changed.`
+    );
+  }
+  // FTS - index filepath (collection/path), title, and content.
+  ensureDocumentsFtsSchema(db);
+  runStoreMigrations(db, migrationDeps);
   rebuildFTSForCjkNormalization(db);
+  migrateFtsToContentless(db);
 }
 
 // =============================================================================

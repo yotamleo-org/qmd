@@ -31,6 +31,19 @@ Carried on top of tobi/qmd v2.9.0 (HIMMEL-10446 resync; earlier HIMMEL-5952):
   the schema DDL and every stamp, so the database and its WAL keep their bytes.
   The CLI, the SDK and the MCP stdio and HTTP servers all open stores through
   that gate; lock and pid state files do not (HIMMEL-12554).
+- Build C stores `documents_fts` as an FTS5 contentless-delete table at
+  `user_version` 3 (columns, tokenizer, rowid and bm25 weights unchanged, so
+  ranked hits are the same; the body text is no longer stored twice). A new
+  store is created at v3. An existing index below v3 is refused, with no byte
+  of the database or its WAL changed, by every ordinary open; it migrates only
+  when `QMD_MAINTENANCE_MIGRATE_V3=1` is set by the fenced maintenance child:
+  the vector partition step completes first, a content-bearing shadow is built
+  with no lock, and one transaction swaps the table, reconciles concurrent
+  writes, installs the triggers and stamps the version and CJK marker, so a
+  kill before the commit leaves the v2 store for the bridge build and a second
+  opener skips. An open of a v3 store checks the table, triggers and marker and
+  reports a mismatch instead of repairing it, and removes shadow tables whose
+  builder has died (HIMMEL-12554).
 - Plain-text `query` bursts are admission-gated, and typed vec searches are
   capped and serialized (HIMMEL-5891).
 - MCP `query` returns a task (`resultType: "task"`) when the request declares

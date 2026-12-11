@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { openDatabase, loadSqliteVec, type Database } from "../src/db.js";
 import { createStore, insertContent, insertDocument, type Store } from "../src/store.js";
 import {
+  CONTENTLESS_FTS_VERSION,
   VECTOR_PARTITION_VERSION,
   getUserVersion,
   migrateVectorLayout,
@@ -149,11 +150,12 @@ const STANDARD_B_ROWS = 1 + 1;
 const STANDARD_LEGACY_ROWS = 2 + 1 + 1 + 1 + 1 + 1 + 12;
 
 describe("migrateVectorLayout", () => {
-  test("a fresh store has nothing to copy and reaches the partition version at open", async () => {
+  test("a fresh store has nothing to copy and is created past the partition version", async () => {
     const s = await openStore();
-    expect(getUserVersion(s.db)).toBeGreaterThanOrEqual(1);
+    expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     expect(migrateVectorLayout(s.db, { sqliteVecAvailable: true })).toBe("applied");
-    expect(getUserVersion(s.db)).toBe(VECTOR_PARTITION_VERSION);
+    // The vector step stamps at least version 2; it never lowers a newer stamp.
+    expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     expect(vecLayout(s.db).kind).toBe("none");
   });
 
@@ -418,7 +420,7 @@ describe("migrateVectorLayout", () => {
 describe("runStoreMigrations", () => {
   test("migrates a legacy table an older build created on a stamped store", async () => {
     const s = await openStore();
-    expect(getUserVersion(s.db)).toBe(VECTOR_PARTITION_VERSION);
+    expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     seedStandardFixture(s.db);
     s.db.exec(`PRAGMA user_version = ${VECTOR_PARTITION_VERSION}`);
     expect(vecLayout(s.db).kind).toBe("legacy");
@@ -434,7 +436,7 @@ describe("runStoreMigrations", () => {
 
   test("keeps the legacy table in place when the repair fails on a stamped store", async () => {
     const s = await openStore();
-    expect(getUserVersion(s.db)).toBe(VECTOR_PARTITION_VERSION);
+    expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     seedStandardFixture(s.db);
     s.db.exec(`PRAGMA user_version = ${VECTOR_PARTITION_VERSION}`);
     createPartitionedVecTable(s.db, DIMS + 1);
@@ -455,7 +457,7 @@ describe("runStoreMigrations", () => {
 
     runStoreMigrations(s.db, { installFtsSyncTriggers: () => { throw new Error("must not reinstall"); }, sqliteVecAvailable: true });
 
-    expect(getUserVersion(s.db)).toBe(VECTOR_PARTITION_VERSION);
+    expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     expect(vecLayout(s.db)).toMatchObject({ kind: "partitioned", dimensions: DIMS });
   });
 });

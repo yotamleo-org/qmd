@@ -32,26 +32,56 @@ import {
 export const FTS_SYNC_TRIGGERS_VERSION = 1;
 export const VECTOR_PARTITION_VERSION = 2;
 
+/** The version that publishes `documents_fts` as a contentless-delete table. */
+export const CONTENTLESS_FTS_VERSION = 3;
+
 /**
  * The highest `PRAGMA user_version` this build opens. A store stamped higher was
  * written by a newer build whose schema this one does not know; opening it
  * would repair or overwrite that schema (a WAL switch, DDL or a stamp are all
- * writes), so the open is refused before any of them. This is the bridge
- * build's guarantee: it is the binary an operator rolls a store back to.
+ * writes), so the open is refused before any of them. The bridge build (B)
+ * ships 2 and is the binary an operator rolls a store back to; this build (C)
+ * ships 3.
  */
-export const MAX_SUPPORTED_USER_VERSION = 2;
+export const MAX_SUPPORTED_USER_VERSION = CONTENTLESS_FTS_VERSION;
+
+/**
+ * Set to 1 by the fenced maintenance child that migrates a store to v3. The
+ * fence itself (the exclusive store-family lock, the backup) belongs to the
+ * caller; an ordinary open never sets it.
+ */
+export const MAINTENANCE_MIGRATE_V3_ENV = "QMD_MAINTENANCE_MIGRATE_V3";
+
+export function maintenanceMigrationRequested(vars: NodeJS.ProcessEnv = process.env): boolean {
+  return vars[MAINTENANCE_MIGRATE_V3_ENV] === "1";
+}
 
 /**
  * The reason this build refuses to open a store file as it is on disk, or null
  * when it may. Runs on a read-only probe, before the WAL switch or any DDL.
+ *
+ * - Above the supported version: written by a newer build; never touched.
+ * - An existing index below v3: only the maintenance migration may open it. An
+ *   ordinary open would otherwise migrate it unfenced, and the bridge build
+ *   could no longer read it afterwards.
+ * - A store that does not exist yet (or holds no index) is created at v3.
  */
-export function storeOpenRefusal(path: string, probe: StoreProbe): string | null {
+export function storeOpenRefusal(path: string, probe: StoreProbe, maintenance: boolean = maintenanceMigrationRequested()): string | null {
   if (probe.userVersion > MAX_SUPPORTED_USER_VERSION) {
     return (
       `qmd: refusing to open ${path}: its schema is at user_version ${probe.userVersion}, ` +
       `newer than this build supports (up to ${MAX_SUPPORTED_USER_VERSION}). Nothing was written. ` +
       `Open it with the qmd build that wrote it, or restore the backup taken before the migration ` +
       `together with the binary that matches it.`
+    );
+  }
+  if (probe.hasStore && probe.userVersion < CONTENTLESS_FTS_VERSION && !maintenance) {
+    return (
+      `qmd: refusing to open ${path}: it is an existing index at user_version ${probe.userVersion}, ` +
+      `below the contentless full-text layout (user_version ${CONTENTLESS_FTS_VERSION}) this build uses. ` +
+      `Only the fenced maintenance migration (${MAINTENANCE_MIGRATE_V3_ENV}=1, holding the exclusive ` +
+      `store-family lock, after a verified backup) may migrate it; an ordinary open never changes it. ` +
+      `Nothing was written. Route this index to the bridge build until it is migrated.`
     );
   }
   return null;
