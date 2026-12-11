@@ -1,17 +1,3 @@
-/**
- * The three qmd builds test/contentless-migration.test.ts runs side by side,
- * each as a source tree it can start in its own process:
- *
- *   baseline  the fork at BASELINE_SHA, before any store version gate
- *   bridge    baseline plus test/fixtures/contentless-migration/bridge-b.patch,
- *             the frozen source change of bridge build B (max user_version 2)
- *   current   this working tree, build C (max user_version 3)
- *
- * Trees are materialized under <repo>/.qmd-test-builds (git-ignored) so bare
- * imports resolve to the repo's node_modules. The baseline comes from
- * `git archive`, so the run needs the full history: a shallow clone fails here
- * with the fetch instruction rather than skipping.
- */
 import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -19,7 +5,6 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-/** origin/main when the bridge was cut: the last commit with no store version gate. */
 export const BASELINE_SHA = "3098bec85df346f8ca28620301b8d71d98854163";
 export const BRIDGE_PATCH = join(REPO_ROOT, "test/fixtures/contentless-migration/bridge-b.patch");
 
@@ -60,7 +45,6 @@ function materialize(dirName: string, patchPath: string | null): string {
   try {
     renameSync(staging, root);
   } catch (err) {
-    // Another process materialized the same tree first; theirs is identical.
     rmSync(staging, { recursive: true, force: true });
     if (!existsSync(join(root, "src"))) throw err;
   }
@@ -91,7 +75,6 @@ export function currentBuild(): Build {
   return { name: "current", root: REPO_ROOT, driver: DRIVER_SOURCE };
 }
 
-/** The tsx entry that runs TypeScript under Node; Bun runs it directly. */
 function runtimeCommand(driver: string): string[] {
   if ("Bun" in globalThis) return [process.execPath, driver];
   return [process.execPath, join(REPO_ROOT, "node_modules/tsx/dist/cli.mjs"), driver];
@@ -104,7 +87,6 @@ export function wasKilled(run: Pick<DriverRun, "status" | "signal">): boolean {
   return run.signal === "SIGKILL" || run.status === 137;
 }
 
-/** A disposable HOME/XDG so a build never reads or writes a real index or config. */
 export function sandboxEnv(dir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const home = join(dir, "home");
   mkdirSync(join(home, "cache"), { recursive: true });
@@ -138,7 +120,6 @@ export function runDriver(build: Build, dbPath: string, command: string, argumen
   return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr, json };
 }
 
-/** Start a driver without waiting, for two builds racing on one store. */
 export function spawnDriver(build: Build, dbPath: string, command: string, argument: string | undefined, env: NodeJS.ProcessEnv) {
   const [exe, ...args] = runtimeCommand(build.driver);
   return spawnAsync(exe!, [...args, command, dbPath, ...(argument === undefined ? [] : [argument])], build.root, env);
@@ -165,17 +146,14 @@ function spawnAsync(exe: string, args: string[], cwd: string, env: NodeJS.Proces
   });
 }
 
-/** SHA-256 of one store file, or "absent". */
 export function fileDigest(path: string): string {
   return existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : "absent";
 }
 
-/** Digest of the database file and its WAL: the bytes a refused open must not change. */
 export function storeDigest(dbPath: string): { db: string; wal: string } {
   return { db: fileDigest(dbPath), wal: fileDigest(`${dbPath}-wal`) };
 }
 
-/** Copy a store file family (database, WAL) the way a crashed process leaves it. */
 export function copyStore(from: string, to: string): void {
   copyFileSync(from, to);
   if (existsSync(`${from}-wal`)) copyFileSync(`${from}-wal`, `${to}-wal`);

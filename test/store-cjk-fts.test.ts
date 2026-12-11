@@ -82,8 +82,6 @@ function freshDbPath(): string {
 async function setEmptyConfig(): Promise<void> {
   const configDir = await mkdtemp(join(testDir, "config-"));
   process.env.QMD_CONFIG_DIR = configDir;
-  // These fixtures are pre-migration indexes; only the maintenance migration
-  // may open one, and it settles this rebuild at v2 before publishing v3.
   process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
   const emptyConfig: CollectionConfig = { collections: {} };
   await writeFile(join(configDir, "index.yml"), YAML.stringify(emptyConfig));
@@ -170,7 +168,6 @@ describe("rebuildFTSForCjkNormalization — bounded source scan", () => {
     // by an unrelated .all()/.iterate() elsewhere in the 4000-line file.
     const startIdx = storeSrc.indexOf("function buildFtsShadow(");
     expect(startIdx).toBeGreaterThan(-1);
-    // dropFtsShadow() follows the batched source scan.
     const endIdx = storeSrc.indexOf("function dropFtsShadow(", startIdx);
     expect(endIdx).toBeGreaterThan(startIdx);
     const fnBodyRaw = storeSrc.slice(startIdx, endIdx);
@@ -588,7 +585,6 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
       expect(sql).toContain("title");
-      // A new store is created at user_version 3: the contentless-delete table.
       expect(sql.replace(/\s+/g, "")).toContain("content=''");
       expect(sql).toContain("contentless_delete=1");
     } finally {
@@ -662,7 +658,6 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
       expect(sql).toContain("title");
-      // A new store is created at user_version 3: the contentless-delete table.
       expect(sql.replace(/\s+/g, "")).toContain("content=''");
       expect(sql).toContain("contentless_delete=1");
 
@@ -737,8 +732,6 @@ describe("rebuildFTSForCjkNormalization — legacy external-content FTS schema (
       ).get() as { sql?: string } | undefined;
       const sql = (sqlRow?.sql ?? "").toLowerCase();
       expect(sql).toContain("filepath");
-      // The external-content table is gone; the maintenance migration published
-      // the contentless-delete table in its place.
       expect(sql).not.toContain("content='documents'");
       expect(sql.replace(/\s+/g, "")).toContain("content=''");
 

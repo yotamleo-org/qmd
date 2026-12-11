@@ -74,8 +74,6 @@ async function main(): Promise<unknown> {
       }
     }
     case "stamp-kill": {
-      // Leave `user_version` and one cache row in the WAL, then die before any
-      // checkpoint: the state a crashed process leaves behind.
       const db = dbmod.openDatabase(dbPath!);
       db.exec(`PRAGMA wal_autocheckpoint = 0`);
       db.prepare(`INSERT OR REPLACE INTO llm_cache (hash, result, created_at) VALUES ('stamp-kill', 'x', 'now')`).run();
@@ -84,7 +82,6 @@ async function main(): Promise<unknown> {
       return null;
     }
     case "damage-kill": {
-      // Run the damage SQL and die with it still in the WAL.
       const db = dbmod.openDatabase(dbPath!);
       db.exec(`PRAGMA wal_autocheckpoint = 0`);
       db.exec(argument!);
@@ -92,8 +89,6 @@ async function main(): Promise<unknown> {
       return null;
     }
     case "legacy-vectors": {
-      // Rewind a store seeded without vectors to version 1: a legacy hash_seq
-      // vec0 table holds one vector per document hash.
       const db = dbmod.openDatabase(dbPath!);
       try {
         dbmod.loadSqliteVec(db);
@@ -110,7 +105,6 @@ async function main(): Promise<unknown> {
       }
     }
     case "check": {
-      // Read-only judgement of the store: integrity, posting set, leftover shadows.
       const db = dbmod.openDatabase(dbPath!);
       try {
         const integrity = (db.prepare(`PRAGMA integrity_check`).all() as Record<string, string>[]).map((r) => Object.values(r)[0]);
@@ -134,7 +128,6 @@ async function main(): Promise<unknown> {
       }
     }
     case "migrate-pause": {
-      // Hold the migration at a phase for a while, so another process can race it.
       const [phase, ms] = argument!.split(":");
       const hooks: MigrationHooks = store;
       hooks._setContentlessMigrationHookForTesting?.((reached) => {

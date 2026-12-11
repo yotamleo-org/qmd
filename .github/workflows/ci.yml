@@ -19,7 +19,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # test/contentless-migration.test.ts rebuilds the baseline build from git history.
           fetch-depth: 0
 
       - uses: actions/setup-node@v4
@@ -55,7 +54,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # test/contentless-migration.test.ts rebuilds the baseline build from git history.
           fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2

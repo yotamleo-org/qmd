@@ -1245,12 +1245,6 @@ type FtsShadow = {
 
 const FTS_SHADOW_NAME = /^documents_fts_(?:rebuild|snapshot)_(\d+)_\d+_[0-9a-z]*$/;
 
-/**
- * Stream rows from disk into a per-process shadow FTS table plus a per-row
- * identity snapshot. A fixed shadow name made concurrent cold opens collide
- * (`database is locked`, then `no such table: documents_fts_rebuild`) before
- * the schema version could be stamped. No lock is held while it runs.
- */
 function buildFtsShadow(db: Database): FtsShadow {
   const BATCH_SIZE = 500;
   const rebuildSuffix = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
@@ -1343,9 +1337,6 @@ function dropFtsShadow(db: Database, shadow: FtsShadow): void {
  * an unchanged body. Run inside the publish transaction.
  */
 function ftsShadowChanges(db: Database, shadow: FtsShadow): { changedRows: FtsRefreshId[]; unseenRows: FtsRefreshId[] } {
-  // Same id, different identity: the document was rewritten (or
-  // deactivated/removed) after its shadow row was read, so that row is
-  // stale and must not be published by the bulk copy.
   const changedRows = db.prepare(`
     SELECT s.id AS id
     FROM ${shadow.quotedSnapshot} s
@@ -1356,9 +1347,6 @@ function ftsShadowChanges(db: Database, shadow: FtsShadow): { changedRows: FtsRe
       OR s.filepath <> d.collection || '/' || d.path
       OR s.title <> d.title
   `).all() as FtsRefreshId[];
-  // Documents committed after the shadow's last batch read, plus
-  // documents that were inactive when their id was passed and are active
-  // now.
   const unseenRows = db.prepare(`
     SELECT d.id AS id
     FROM documents d
@@ -1377,13 +1365,8 @@ function rebuildFTSForCjkNormalization(db: Database): void {
   if (getUserVersion(db) >= CONTENTLESS_FTS_VERSION) return;
   if (cjkRebuildVersion(db) === FTS_CJK_NORMALIZED_VERSION) return;
 
-  // Clean up the legacy fixed-name shadow table left by an interrupted older
-  // rebuild implementation. New concurrent rebuilds use per-process names below.
   dropTableIfExists(db, "documents_fts_rebuild");
 
-  // Publishing runs in one BEGIN IMMEDIATE with a double-checked version read,
-  // so only one process installs the rebuild, and it reconciles the snapshot's
-  // changes first.
   const shadow = buildFtsShadow(db);
   try {
     // Both the shadow and its identity snapshot are complete; a concurrent
@@ -1544,11 +1527,6 @@ function assertContentlessDeleteSupported(db: Database): void {
   }
 }
 
-/**
- * A v3 store must carry the exact table, its three triggers and the CJK
- * marker. A mismatch is reported, never repaired: the old repair loop drops and
- * recreates the table, which on a v3 store would discard the postings.
- */
 function assertContentlessStoreIntact(db: Database): void {
   const problems: string[] = [];
   if (!documentsFtsExists(db)) problems.push("documents_fts is missing");
@@ -1575,13 +1553,6 @@ function pidIsAlive(pid: number): boolean {
   }
 }
 
-/**
- * Drop the shadow tables a builder left behind when it died before cleaning up
- * (a kill before publication, or after the commit). A table belongs to its
- * builder while that pid is alive, so only a shadow whose pid is gone is
- * removed; a builder in another process keeps its tables. Takes no write lock
- * when there is nothing to drop.
- */
 function sweepOrphanFtsShadows(db: Database): void {
   const names = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'documents\\_fts\\_%' ESCAPE '\\'`).all() as { name: string }[])
     .map((r) => r.name);
@@ -1593,7 +1564,6 @@ function sweepOrphanFtsShadows(db: Database): void {
     try {
       dropTableIfExists(db, name);
     } catch (err) {
-      // Another connection holds the table or the lock; the next open retries.
       if (!isBusyError(err)) throw err;
     }
   }
@@ -1601,14 +1571,8 @@ function sweepOrphanFtsShadows(db: Database): void {
 
 export type ContentlessMigrationPhase = "shadow-built" | "swapped" | "committed";
 
-/**
- * Test-only seam inside the v3 migration, like the rebuild seam above: a test
- * commits writes from another connection after the shadow is built, or kills
- * the process at a phase. Production never installs a hook.
- */
 let _contentlessMigrationHook: ((phase: ContentlessMigrationPhase, db: Database) => void) | null = null;
 
-/** @internal Install the v3 migration seam; pass null to clear it. */
 export function _setContentlessMigrationHookForTesting(
   hook: ((phase: ContentlessMigrationPhase, db: Database) => void) | null
 ): void {
@@ -1669,7 +1633,6 @@ export function migrateFtsToContentless(db: Database): void {
   }
 }
 
-/** A store that does not exist yet: table, triggers, marker and version in one transaction. */
 function createContentlessStore(db: Database): void {
   assertContentlessDeleteSupported(db);
   db.exec(`BEGIN IMMEDIATE`);
@@ -1834,9 +1797,6 @@ function initializeDatabase(db: Database, path: string): void {
     return;
   }
   if (!opened.hasStore) {
-    // Do not CREATE VIRTUAL TABLE as an autocommit statement: FTS5 IF NOT
-    // EXISTS races under WAL (see createDocumentsFtsTable). Creation is one
-    // transaction with a double-checked version read; a racing creator wins.
     createContentlessStore(db);
     runStoreMigrations(db, migrationDeps);
     return;
@@ -1848,7 +1808,6 @@ function initializeDatabase(db: Database, path: string): void {
       `and it is unavailable (${_sqliteVecUnavailableReason ?? "not loaded"}). Nothing was changed.`
     );
   }
-  // FTS - index filepath (collection/path), title, and content.
   ensureDocumentsFtsSchema(db);
   runStoreMigrations(db, migrationDeps);
   rebuildFTSForCjkNormalization(db);

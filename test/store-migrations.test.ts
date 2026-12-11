@@ -154,7 +154,6 @@ describe("migrateVectorLayout", () => {
     const s = await openStore();
     expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     expect(migrateVectorLayout(s.db, { sqliteVecAvailable: true })).toBe("applied");
-    // The vector step stamps at least version 2; it never lowers a newer stamp.
     expect(getUserVersion(s.db)).toBe(CONTENTLESS_FTS_VERSION);
     expect(vecLayout(s.db).kind).toBe("none");
   });

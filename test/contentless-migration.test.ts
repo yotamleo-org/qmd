@@ -1,17 +1,3 @@
-/**
- * Store schema versions across the bridge (B) and contentless (C) builds
- * (HIMMEL-12554, B2-01).
- *
- * Build B is the baseline plus a refusal: it opens stores up to
- * PRAGMA user_version 2 and refuses any higher stamp before it writes a byte.
- * Build C (the working tree) is the one that creates `documents_fts` as a
- * contentless-delete table at user_version 3. Each build runs in its own
- * process (test/_helpers/qmd-builds.ts), on disposable store files with a
- * disposable HOME and XDG, and never on a live index.
- *
- * Every "unchanged" claim is the SHA-256 of the database file and its WAL
- * before and after the open.
- */
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -55,7 +41,6 @@ function freshDir(name: string): string {
   return mkdtempSync(join(root, `${name}-`));
 }
 
-/** A copy of a fixture store in its own directory, the way a restored backup lands. */
 function fixtureCopy(fixture: string, name: string): { dir: string; db: string; env: NodeJS.ProcessEnv } {
   const dir = freshDir(name);
   const db = join(dir, "index.sqlite");
@@ -63,7 +48,6 @@ function fixtureCopy(fixture: string, name: string): { dir: string; db: string; 
   return { dir, db, env: sandboxEnv(dir) };
 }
 
-/** A copy whose WAL carries an uncheckpointed `user_version` stamp, as a crash leaves it. */
 function stampedCopy(fixture: string, version: number, name: string): { dir: string; db: string; env: NodeJS.ProcessEnv } {
   const copy = fixtureCopy(fixture, name);
   const stamped = runDriver(baseline, copy.db, "stamp-kill", String(version), copy.env);
@@ -134,7 +118,6 @@ describe("bridge build B (max user_version 2)", () => {
   test("refuses a v3 store for the CLI, the MCP stdio server and the MCP HTTP server before any write", () => {
     const dir = freshDir("bridge-surfaces");
     const env = sandboxEnv(dir);
-    // The CLI names its store by index: <XDG_CACHE_HOME>/qmd/<index>.sqlite.
     mkdirSync(join(env.XDG_CACHE_HOME!, "qmd"), { recursive: true });
     const named = join(env.XDG_CACHE_HOME!, "qmd", "frozen.sqlite");
     copyStore(v2Fixture, named);
@@ -215,11 +198,8 @@ describe("every store opener passes the version gate", () => {
       .map((file) => ({ file, text: readFileSync(join(REPO_ROOT, "src", file), "utf8") }));
     const opener = (pattern: RegExp) => sources.filter(({ text }) => pattern.test(text)).map(({ file }) => file).sort();
 
-    // Raw constructors live in db.ts alone.
     expect(opener(/\bnew (?:_?Database|BunDatabase)\(/)).toEqual(["db.ts"]);
-    // Store databases open through the gated opener, from createStore alone.
     expect(opener(/\bopenStoreDatabase\(/)).toEqual(["db.ts", "store.ts"]);
-    // The ungated opener serves state files that hold no index: lock and pid databases.
     expect(opener(/\bopenDatabase\(/)).toEqual(["cli/embed-lock.ts", "cli/mcp-pid.ts", "collections.ts", "db.ts", "trust.ts"]);
   });
 });
@@ -234,7 +214,6 @@ function expectV3(run: DriverRun) {
   expect(run.json?.marker).toBe("1");
 }
 
-/** The store is complete: integrity ok, one posting per active document, no shadow left. */
 function expectComplete(db: string, env: NodeJS.ProcessEnv, shadowsLeft: "none" | "any" = "none") {
   const check = runDriver(current, db, "check", undefined, env);
   expect(check.status, check.stderr).toBe(0);
@@ -245,7 +224,6 @@ function expectComplete(db: string, env: NodeJS.ProcessEnv, shadowsLeft: "none" 
   return check;
 }
 
-/** The canonical rows, vectors and ranked hits a migration must not change. */
 function logicalState(build: Build, db: string, env: NodeJS.ProcessEnv) {
   const digest = runDriver(build, db, "digest", JSON.stringify(QUERIES), env);
   expect(digest.status, digest.stderr).toBe(0);
@@ -290,7 +268,6 @@ describe("store probe", () => {
     const db = openDatabase(path);
     db.exec(`CREATE TABLE content (hash TEXT PRIMARY KEY, doc TEXT NOT NULL, created_at TEXT NOT NULL)`);
     db.exec(`CREATE TABLE documents (id INTEGER PRIMARY KEY, collection TEXT, path TEXT, title TEXT, hash TEXT, created_at TEXT, modified_at TEXT, active INTEGER)`);
-    // A crash after the tables and before the index leaves exactly this.
     expect(probeStoreFile(path)).toEqual({ userVersion: 0, hasStore: false });
     db.exec(`INSERT INTO content VALUES ('h', 'body', 'now')`);
     expect(probeStoreFile(path)).toEqual({ userVersion: 0, hasStore: true });
@@ -439,7 +416,6 @@ describe("build C: maintenance migration v2 -> v3", () => {
     if (version === 0) expect(wasKilled(runDriver(baseline, copy.db, "stamp-kill", "0", copy.env))).toBe(true);
     const reference = fixtureCopy(fixture(), `c-migrate-ref-${version}`);
     if (version === 0) expect(wasKilled(runDriver(baseline, reference.db, "stamp-kill", "0", reference.env))).toBe(true);
-    // The baseline reads the same store as the logical reference: what its own open leaves.
     expect(runDriver(baseline, reference.db, "open", undefined, reference.env).status).toBe(0);
     const expected = logicalState(baseline, reference.db, reference.env);
 
@@ -482,7 +458,6 @@ describe("build C: maintenance migration v2 -> v3", () => {
     const fast = await spawnDriver(current, copy.db, "open", undefined, env);
     const fastEnded = Date.now();
     const slowDone = await slow;
-    // The slow opener was still holding its shadow when the fast one published.
     expect(fastEnded).toBeLessThan(slowEnded);
 
     expect(fast.status, fast.stderr).toBe(0);
@@ -710,7 +685,6 @@ describe("build C: verified backup round trip", () => {
   test("backup -> C (maintenance) -> B refuses -> restore the backup -> B works with the same logical state", () => {
     const live = fixtureCopy(v2Fixture, "c-roundtrip");
     const backup = join(freshDir("c-roundtrip-backup"), "index.sqlite");
-    // The verified backup is the settled v2 store, taken before the migration.
     expect(runDriver(bridge, live.db, "open", undefined, live.env).status).toBe(0);
     copyStore(live.db, backup);
     const original = logicalState(bridge, backup, live.env);
@@ -726,7 +700,6 @@ describe("build C: verified backup round trip", () => {
     expect(refused.stderr).toMatch(/user_version 3.*newer than this build supports/);
     expect(storeDigest(live.db)).toEqual(v3Digest);
 
-    // Restore the database and its WAL as a pair; the stale -shm goes with the old pair.
     rmSync(`${live.db}-wal`, { force: true });
     rmSync(`${live.db}-shm`, { force: true });
     copyStore(backup, live.db);

@@ -150,8 +150,6 @@ export class StoreOpenRefusedError extends Error {
 
 /** Read `user_version` and whether the schema holds an index from an open connection. */
 export function readStoreProbe(db: Database): StoreProbe {
-  // One read snapshot: a creator committing between the two reads would
-  // otherwise show an index with its version not yet stamped.
   db.exec(`BEGIN`);
   try {
     return readStoreProbeSnapshot(db);

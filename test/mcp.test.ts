@@ -997,7 +997,6 @@ describe.skipIf(!!process.env.CI)("MCP HTTP Transport", () => {
     // Point createStore() at our test DB
     process.env.INDEX_PATH = httpTestDbPath;
     process.env.QMD_CONFIG_DIR = httpTestConfigDir;
-    // The hand-built seed is a pre-v3 index: only the maintenance migration opens it.
     process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
 
     handle = await startMcpHttpServer(0, { quiet: true }); // OS-assigned ephemeral port
@@ -1278,7 +1277,6 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     configDir = await mkdtemp(configPrefix);
     await writeFile(join(configDir, "index.yml"), YAML.stringify(testConfig));
 
-    // The hand-built seed is a pre-v3 index: only the maintenance migration opens it.
     process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
     process.env.INDEX_PATH = dbPath;
     process.env.QMD_CONFIG_DIR = configDir;
@@ -1595,7 +1593,6 @@ describe("MCP HTTP Transport — legacy FTS seed (#792)", () => {
   test("startMcpHttpServer opens a DB seeded like the MCP helper (name/body + content='documents')", async () => {
     const origIndexPath = process.env.INDEX_PATH;
     const origConfigDir = process.env.QMD_CONFIG_DIR;
-    // The seed is a pre-v3 index: only the maintenance migration may open it.
     const origMaintenance = process.env.QMD_MAINTENANCE_MIGRATE_V3;
     process.env.QMD_MAINTENANCE_MIGRATE_V3 = "1";
     const dbPath = `/tmp/qmd-mcp-http-legacy-fts-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`;

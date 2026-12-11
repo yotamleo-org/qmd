@@ -12,11 +12,7 @@ EXTENDS Naturals
 \*
 \* src/store.ts: the one-time CJK FTS rebuild in
 \* rebuildFTSForCjkNormalization racing a concurrent `qmd update`
-\* (reindexCollection) on the same index, from two processes. The user_version 3
-\* migration (migrateFtsToContentless) publishes through the same shadow,
-\* snapshot and reconcile steps; it differs only in that the publish transaction
-\* drops and recreates documents_fts as a contentless-delete table and stamps
-\* user_version 3 with the marker, so the same promise and models cover it.
+\* (reindexCollection) on the same index, from two processes.
 \*   P: reads documents JOIN content into a per-process shadow FTS table in
 \*      batches of 500 OUTSIDE any transaction and without the writer lock,
 \*      recording each row's identity (hash, path, title) in a per-process
