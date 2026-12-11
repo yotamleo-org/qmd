@@ -11,12 +11,14 @@
  * SQLite build before creating any database instances.
  */
 
+import { statSync } from "node:fs";
+
 export const isBun = "Bun" in globalThis;
 
 export type SQLiteValue = string | number | bigint | Buffer | Uint8Array | Float32Array | null;
 export type SQLiteParams = readonly SQLiteValue[];
 
-type DatabaseConstructor = new (path: string) => Database;
+type DatabaseConstructor = new (path: string, options?: { readonly?: boolean }) => Database;
 type LoadableSqliteDatabase = Pick<Database, "loadExtension">;
 
 let _Database: DatabaseConstructor;
@@ -117,12 +119,99 @@ function enableWal(db: Database, budgetMs: number): void {
  */
 export function openDatabase(path: string): Database {
   const db = new _Database(path) as Database;
-  const raw = process.env.QMD_SQLITE_BUSY_TIMEOUT;
-  const parsed = raw !== undefined && raw !== "" ? Number(raw) : Number.NaN;
-  const busyTimeoutMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
+  const busyTimeoutMs = busyTimeoutFromEnv();
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   enableWal(db, busyTimeoutMs);
   return db;
+}
+
+function busyTimeoutFromEnv(): number {
+  const raw = process.env.QMD_SQLITE_BUSY_TIMEOUT;
+  const parsed = raw !== undefined && raw !== "" ? Number(raw) : Number.NaN;
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 120_000;
+}
+
+/** What an existing database file says about itself, read before any write. */
+export type StoreProbe = {
+  /** `PRAGMA user_version`; 0 for a file that does not exist yet. */
+  userVersion: number;
+  /** True when the file holds an index: an FTS table, or any document or content row. */
+  hasStore: boolean;
+};
+
+/** A store open the build refuses, raised before the file is written. */
+export class StoreOpenRefusedError extends Error {
+  readonly code = "QMD_STORE_OPEN_REFUSED";
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreOpenRefusedError";
+  }
+}
+
+/** Read `user_version` and whether the schema holds an index from an open connection. */
+export function readStoreProbe(db: Database): StoreProbe {
+  const versionRow = db.prepare(`PRAGMA user_version`).get() as Record<string, number> | undefined;
+  const version = versionRow ? Object.values(versionRow)[0] : 0;
+  const userVersion = typeof version === "number" ? version : Number(version) || 0;
+  const tables = new Set(
+    (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('documents_fts', 'documents', 'content')`).all() as { name: string }[])
+      .map((row) => row.name),
+  );
+  let hasStore = tables.has("documents_fts");
+  for (const table of ["documents", "content"]) {
+    if (!hasStore && tables.has(table)) hasStore = db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined;
+  }
+  return { userVersion, hasStore };
+}
+
+function probeFilePath(path: string): string | null {
+  if (path === "" || path === ":memory:") return null;
+  if (!path.startsWith("file:")) return path;
+  try {
+    const url = new URL(path);
+    return url.pathname === "" || url.pathname === ":memory:" ? null : decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+}
+
+function fileBytes(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Read a store file's `user_version` without writing to it. A read-only
+ * connection neither switches the journal mode nor checkpoints or removes the
+ * WAL when it closes, so the file and its WAL keep their bytes. A file that is
+ * absent, or empty with no WAL, is a store that does not exist yet.
+ */
+export function probeStoreFile(path: string): StoreProbe {
+  const file = probeFilePath(path);
+  if (file === null || (fileBytes(file) === 0 && fileBytes(`${file}-wal`) === 0)) {
+    return { userVersion: 0, hasStore: false };
+  }
+  const db = new _Database(file, { readonly: true }) as Database;
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutFromEnv()}`);
+    return readStoreProbe(db);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Open a store database after `refuse` has judged the file as it is on disk.
+ * The judgement reads through a read-only connection before the WAL switch, so
+ * a refused open leaves the database and its WAL exactly as they were.
+ */
+export function openStoreDatabase(path: string, refuse: (probe: StoreProbe) => string | null): Database {
+  const message = refuse(probeStoreFile(path));
+  if (message !== null) throw new StoreOpenRefusedError(message);
+  return openDatabase(path);
 }
 
 /**

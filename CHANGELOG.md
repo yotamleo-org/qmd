@@ -26,6 +26,11 @@ Carried on top of tobi/qmd v2.9.0 (HIMMEL-10446 resync; earlier HIMMEL-5952):
   both ran a `BEGIN IMMEDIATE` on every open, so a `qmd query` behind a long
   `update` or `embed` died with `SQLITE_BUSY` and printed the processor schema
   DDL (HIMMEL-11508).
+- Bridge build B refuses a store whose `user_version` is above 2 before it
+  writes anything: a read-only probe judges the file ahead of the WAL switch,
+  the schema DDL and every stamp, so the database and its WAL keep their bytes.
+  The CLI, the SDK and the MCP stdio and HTTP servers all open stores through
+  that gate; lock and pid state files do not (HIMMEL-12554).
 - Plain-text `query` bursts are admission-gated, and typed vec searches are
   capped and serialized (HIMMEL-5891).
 - MCP `query` returns a task (`resultType: "task"`) when the request declares

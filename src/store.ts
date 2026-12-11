@@ -11,7 +11,7 @@
  *   const store = createStore();
  */
 
-import { openDatabase, loadSqliteVec } from "./db.js";
+import { openStoreDatabase, readStoreProbe, StoreOpenRefusedError, loadSqliteVec } from "./db.js";
 // The embed lock is the one crash-safe cross-process domain for embedding this
 // index; store.ts is where every embed entry point (SDK, CLI, direct calls)
 // funnels through, so it joins that domain here rather than in each caller.
@@ -53,6 +53,7 @@ import {
   getUserVersion,
   migrateVectorLayout,
   runStoreMigrations,
+  storeOpenRefusal,
   type VectorMigrationProgress,
 } from "./store-migrations.js";
 import type { Database, SQLiteValue } from "./db.js";
@@ -1384,7 +1385,12 @@ function rebuildFTSForCjkNormalization(db: Database): void {
   }
 }
 
-function initializeDatabase(db: Database): void {
+function initializeDatabase(db: Database, path: string): void {
+  // The version gate ran on a read-only probe before this connection opened;
+  // a process that stamped the file in between is caught here, before any DDL.
+  const refusal = storeOpenRefusal(path, readStoreProbe(db));
+  if (refusal !== null) throw new StoreOpenRefusedError(refusal);
+
   try {
     loadSqliteVec(db);
     verifySqliteVecLoaded(db);
@@ -3165,8 +3171,13 @@ async function embedWithIndexLockHeld(
  */
 export function createStore(dbPath?: string): Store {
   const resolvedPath = dbPath || getDefaultDbPath();
-  const db = openDatabase(resolvedPath);
-  initializeDatabase(db);
+  const db = openStoreDatabase(resolvedPath, (probe) => storeOpenRefusal(resolvedPath, probe));
+  try {
+    initializeDatabase(db, resolvedPath);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   const store: Store = {
     db,

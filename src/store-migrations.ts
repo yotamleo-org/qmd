@@ -15,7 +15,7 @@
  * share one IMMEDIATE transaction, so that drop is the flip.
  */
 
-import type { Database } from "./db.js";
+import type { Database, StoreProbe } from "./db.js";
 import {
   LEGACY_VEC_TABLE,
   PartitionWriter,
@@ -31,6 +31,31 @@ import {
 
 export const FTS_SYNC_TRIGGERS_VERSION = 1;
 export const VECTOR_PARTITION_VERSION = 2;
+
+/**
+ * The highest `PRAGMA user_version` this build opens. A store stamped higher was
+ * written by a newer build whose schema this one does not know; opening it
+ * would repair or overwrite that schema (a WAL switch, DDL or a stamp are all
+ * writes), so the open is refused before any of them. This is the bridge
+ * build's guarantee: it is the binary an operator rolls a store back to.
+ */
+export const MAX_SUPPORTED_USER_VERSION = 2;
+
+/**
+ * The reason this build refuses to open a store file as it is on disk, or null
+ * when it may. Runs on a read-only probe, before the WAL switch or any DDL.
+ */
+export function storeOpenRefusal(path: string, probe: StoreProbe): string | null {
+  if (probe.userVersion > MAX_SUPPORTED_USER_VERSION) {
+    return (
+      `qmd: refusing to open ${path}: its schema is at user_version ${probe.userVersion}, ` +
+      `newer than this build supports (up to ${MAX_SUPPORTED_USER_VERSION}). Nothing was written. ` +
+      `Open it with the qmd build that wrote it, or restore the backup taken before the migration ` +
+      `together with the binary that matches it.`
+    );
+  }
+  return null;
+}
 
 const CURSOR_KEY = "vector_partition_cursor";
 
