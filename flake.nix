@@ -44,8 +44,8 @@
         });
 
         nodeModulesHashes = {
-          x86_64-linux = "sha256-kJxkCAZSLpOnocrhhV+8MK1m+U1WMtp0YGINCgZIts8=";
-          aarch64-darwin = "sha256-qQHOGudhNNgQM10JHEWqz8lXG27g7F3bPReLQLpMRK0=";
+          x86_64-linux = "sha256-rNUsqy5Cf9uWIzIZ1i9Xzji+xwGUeOdYe2BGem2A+fg=";
+          aarch64-darwin = "sha256-NJLurEi5t/1aN0hQkPS8ljWGKRqHUkTV7aWsqfb53iY=";
 
           # Populate these on first build for additional hosts if/when needed.
           aarch64-linux = pkgs.lib.fakeHash;
