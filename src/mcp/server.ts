@@ -2617,6 +2617,7 @@ export async function startMcpHttpServer(
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EADDRNOTAVAIL" && code !== "EAFNOSUPPORT") {
         listeners[0]!.close();
+        listeners[0]!.closeAllConnections?.();
         throw error;
       }
       log(`No IPv6 loopback on this machine (${code}); listening on ${firstAddress} only`);

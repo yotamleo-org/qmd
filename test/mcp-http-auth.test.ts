@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { mkdtempSync, rmSync, statSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadOrCreateToken, checkBearer } from "../src/mcp/auth.ts";
 import { startMcpHttpServer, type HttpServerHandle } from "../src/mcp/server.ts";
@@ -38,6 +38,9 @@ describe("http bearer token file", () => {
   });
 });
 
+const hasIpv6Loopback = Object.values(networkInterfaces()).flat().some(i => i?.address === "::1");
+const loopbacks = hasIpv6Loopback ? ["127.0.0.1", "[::1]"] : ["127.0.0.1"];
+
 describe("HTTP daemon requires the bearer token", () => {
   let handle: HttpServerHandle;
   let dir: string;
@@ -69,13 +72,21 @@ describe("HTTP daemon requires the bearer token", () => {
     expect((await post(p)).status).toBe(401);
   });
 
-  test.each(["127.0.0.1", "[::1]"])("answers on %s, and still only with the token", async (address) => {
+  test.each(loopbacks)("answers on %s, and still only with the token", async (address) => {
     const query = (headers: Record<string, string>) =>
       fetch(`http://${address}:${handle.port}/query`, {
         method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "not json",
       });
     expect((await query({})).status).toBe(401);
-    expect((await query({ Authorization: `Bearer ${TOKEN}` })).status).not.toBe(401);
+    expect((await query({ Authorization: `Bearer ${TOKEN}` })).status).toBe(400);
+  });
+
+  test("stop() closes every address", async () => {
+    const other = await startMcpHttpServer(0, { quiet: true, authToken: TOKEN, dbPath: join(dir, "other.sqlite") });
+    const health = (address: string) => fetch(`http://${address}:${other.port}/health`);
+    for (const address of loopbacks) expect((await health(address)).status).toBe(200);
+    await other.stop();
+    for (const address of loopbacks) await expect(health(address)).rejects.toThrow();
   });
 
   test("a wrong token is 401", async () => {
