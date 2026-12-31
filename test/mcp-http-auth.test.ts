@@ -69,6 +69,15 @@ describe("HTTP daemon requires the bearer token", () => {
     expect((await post(p)).status).toBe(401);
   });
 
+  test.each(["127.0.0.1", "[::1]"])("answers on %s, and still only with the token", async (address) => {
+    const query = (headers: Record<string, string>) =>
+      fetch(`http://${address}:${handle.port}/query`, {
+        method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "not json",
+      });
+    expect((await query({})).status).toBe(401);
+    expect((await query({ Authorization: `Bearer ${TOKEN}` })).status).not.toBe(401);
+  });
+
   test("a wrong token is 401", async () => {
     expect((await post("/query", { Authorization: "Bearer nope" })).status).toBe(401);
   });
