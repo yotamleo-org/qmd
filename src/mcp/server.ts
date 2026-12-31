@@ -2264,7 +2264,7 @@ export async function startMcpHttpServer(
     });
   }
 
-  const httpServer = createServer(async (nodeReq: IncomingMessage, nodeRes: ServerResponse) => {
+  const handleRequest = async (nodeReq: IncomingMessage, nodeRes: ServerResponse): Promise<void> => {
     const reqStart = Date.now();
     const pathname = (nodeReq.url || "/").split("?")[0];
 
@@ -2301,7 +2301,7 @@ export async function startMcpHttpServer(
     // A finished response makes its keep-alive socket idle; during teardown it
     // must go, or the listener would wait for it until the deadline.
     nodeRes.once("finish", () => {
-      if (closingListener) httpServer.closeIdleConnections?.();
+      if (closingListener) for (const server of listeners) server.closeIdleConnections?.();
     });
 
     try {
@@ -2593,17 +2593,40 @@ export async function startMcpHttpServer(
       // listener-close step of teardown, not to the drain.
       releaseAdmission();
     }
-  });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.on("error", reject);
-    httpServer.listen(port, host, () => resolve());
-  });
+  const listeners: Server[] = [];
+  const listen = async (listenPort: number, address: string): Promise<number> => {
+    const server = createServer(handleRequest);
+    await new Promise<void>((resolve, reject) => {
+      server.on("error", reject);
+      server.listen(listenPort, address, () => resolve());
+    });
+    listeners.push(server);
+    return (server.address() as AddressInfo).port;
+  };
 
-  const actualPort = (httpServer.address() as AddressInfo).port;
+  // "localhost" names two addresses, and listen() binds only the first one the
+  // resolver returns, so a client that picks the other one is refused.
+  const [firstAddress, secondAddress] = host === "localhost" ? ["127.0.0.1", "::1"] : [host];
+  const actualPort = await listen(port, firstAddress!);
+  if (secondAddress !== undefined) {
+    try {
+      await listen(actualPort, secondAddress);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EADDRNOTAVAIL" && code !== "EAFNOSUPPORT") {
+        listeners[0]!.close();
+        listeners[0]!.closeAllConnections?.();
+        throw error;
+      }
+      log(`No IPv6 loopback on this machine (${code}); listening on ${firstAddress} only`);
+    }
+  }
+  const httpServer = listeners[0]!;
 
-  // Listener completion: the callback of httpServer.close() fires once every
-  // connection ended. It is resolved exactly once, by the step that issues the
+  // Listener completion: the callback of close() fires once every connection of
+  // that listener ended, and the last listener to finish resolves this. It is resolved exactly once, by the step that issues the
   // close, and awaited under the same deadline as everything else.
   const listenerClosed = Promise.withResolvers<void>();
 
@@ -2641,16 +2664,19 @@ export async function startMcpHttpServer(
           if (!abort.signal.aborted) abort.abort(reason);
         }
       },
-      severConnections: () => httpServer.closeAllConnections?.(),
+      severConnections: () => { for (const server of listeners) server.closeAllConnections?.(); },
       beginListenerClose: () => {
         closingListener = true;
         try {
-          httpServer.close(() => listenerClosed.resolve());
+          let open = listeners.length;
+          for (const server of listeners) {
+            server.close(() => { if (--open === 0) listenerClosed.resolve(); });
+          }
         } catch (error) {
           listenerClosed.resolve();
           throw error;
         } finally {
-          httpServer.closeIdleConnections?.();
+          for (const server of listeners) server.closeIdleConnections?.();
         }
       },
       listenerClosed: () => listenerClosed.promise,
